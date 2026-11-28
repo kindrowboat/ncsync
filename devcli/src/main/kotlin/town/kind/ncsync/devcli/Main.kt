@@ -10,6 +10,8 @@ import town.kind.ncsync.engine.IgnoreRules
 import town.kind.ncsync.engine.InMemoryStateStore
 import town.kind.ncsync.engine.LocalScanner
 import town.kind.ncsync.engine.Records
+import town.kind.ncsync.engine.RemoteEntry
+import town.kind.ncsync.engine.RemoteIndex
 import town.kind.ncsync.engine.RemoteLister
 import town.kind.ncsync.engine.ServerProbe
 import town.kind.ncsync.engine.SyncEngine
@@ -80,16 +82,15 @@ fun main(args: Array<String>) {
         }
 
         val store = InMemoryStateStore()
-        var rootEtag: String? = null
         if (cmd == "dry-run" && stateFile != null && Files.exists(stateFile)) {
-            rootEtag = StateFile.read(stateFile, store)
-            println("state: ${store.allRecords().size} records from $stateFile")
+            StateFile.read(stateFile, store)
+            println("state: ${store.allRecords().size} records, ${store.remoteIndex()?.entries?.size ?: 0} indexed server entries, from $stateFile")
         }
 
         val dav = WebDav(http, account, info.userId, remoteRoot)
         if (dav.stat() == null) fail("no folder '$remoteRoot' on the server")
         val t1 = System.nanoTime()
-        val remote = RemoteLister(dav).snapshot(store, rootEtag)
+        val remote = RemoteLister(dav).snapshot(store)
         val t2 = System.nanoTime()
         val local = localSnapshot(LocalScanner.scan(localRoot))
         val t3 = System.nanoTime()
@@ -113,7 +114,8 @@ fun main(args: Array<String>) {
             }.map { it.path }
             val out = InMemoryStateStore()
             for (p in agreed) out.put(Records.of(local[p]!!, remote.snapshot[p]!!))
-            StateFile.write(stateFile!!, out.allRecords(), remote.rootEtag)
+            out.putRemoteIndex(store.remoteIndex()!!)
+            StateFile.write(stateFile!!, out)
             println("baseline: wrote ${agreed.size} records to $stateFile")
             println("left out (not yet the same on both sides): ${plan.classification.changes.size - agreed.size}")
         }
@@ -162,25 +164,35 @@ private fun fail(msg: String): Nothing {
 object StateFile {
     private const val HEADER = "# ncsync-dev state v1"
 
-    fun write(file: Path, records: Collection<FileRecord>, rootEtag: String?) {
-        val lines = mutableListOf(HEADER, "root-etag\t${rootEtag.orEmpty()}")
-        records.sortedBy { it.path }.forEach { r ->
-            lines += listOf(esc(r.path), if (r.isDir) "d" else "f", r.fileId, esc(r.etag), r.localMtime, r.localSize, r.remoteMtime).joinToString("\t")
+    /** Lines: `rec` (a sync record), `idx` (an entry of the server index), `root` (the index's root ETag). */
+    fun write(file: Path, store: InMemoryStateStore) {
+        val lines = mutableListOf(HEADER)
+        store.remoteIndex()?.let { ix ->
+            lines += "root\t${esc(ix.rootEtag)}"
+            ix.entries.sortedBy { it.path }.forEach { e ->
+                lines += listOf("idx", esc(e.path), if (e.isDir) "d" else "f", e.fileId, esc(e.etag), e.mtime, e.size).joinToString("\t")
+            }
+        }
+        store.allRecords().sortedBy { it.path }.forEach { r ->
+            lines += listOf("rec", esc(r.path), if (r.isDir) "d" else "f", r.fileId, esc(r.etag), r.localMtime, r.localSize, r.remoteMtime).joinToString("\t")
         }
         Files.write(file, lines)
     }
 
-    /** Loads the records into [store]; returns the recorded root ETag. */
-    fun read(file: Path, store: InMemoryStateStore): String? {
+    fun read(file: Path, store: InMemoryStateStore) {
         val lines = Files.readAllLines(file)
         require(lines.firstOrNull() == HEADER) { "$file is not an ncsync-dev state file" }
         var root: String? = null
+        val idx = mutableListOf<RemoteEntry>()
         for (line in lines.drop(1)) {
             val f = line.split('\t')
-            if (f[0] == "root-etag") { root = f.getOrNull(1)?.ifEmpty { null }; continue }
-            store.put(FileRecord(unesc(f[0]), f[1] == "d", f[2].toLong(), unesc(f[3]), f[4].toLong(), f[5].toLong(), f[6].toLong()))
+            when (f[0]) {
+                "root" -> root = unesc(f[1])
+                "idx" -> idx += RemoteEntry(unesc(f[1]), f[2] == "d", f[3].toLong(), unesc(f[4]), f[5].toLong(), f[6].toLong())
+                "rec" -> store.put(FileRecord(unesc(f[1]), f[2] == "d", f[3].toLong(), unesc(f[4]), f[5].toLong(), f[6].toLong(), f[7].toLong()))
+            }
         }
-        return root
+        if (root != null) store.putRemoteIndex(RemoteIndex(root, idx))
     }
 
     private fun esc(s: String) = s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")

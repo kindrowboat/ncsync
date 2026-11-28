@@ -80,7 +80,7 @@ Why build it: FolderSync works but is slow, because it rescans everything. The o
 
 ### Stack
 
-Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database), WorkManager, kotlinx.coroutines. Login uses Nextcloud Login Flow v2, so the app gets its own app password; we never type the main password. Tests run against a local Nextcloud in Docker.
+Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database), WorkManager, kotlinx.coroutines. Login uses Nextcloud Login Flow v2, so the app gets its own app password; we never type the main password. Unit tests run on the JVM; server tests are run by hand with `ncsync-dev` against a test folder (see `docs/manual-tests.md`). No Docker server.
 
 ## Milestones
 
@@ -91,7 +91,8 @@ Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database)
 - 0b. Content URI trigger on `MediaStore.Files`: does it fire when Obsidian saves a `.md` file? How quickly? When the app has been killed?
 - 0c. Time the root-ETag `PROPFIND` and a full listing of a real folder pair. Test the sync-token REPORT on NC 33.
 
-**1. Sync engine core.** State DB, classification, the action plan and dry-run output. Unit tests plus integration tests against Docker Nextcloud.
+**1. Sync engine core.** State DB, classification, the action plan and dry-run output. Unit tests on the JVM, plus hand-run tests against a real server.
+- *Status 2026-11-28:* `engine/` and `devcli/` built, 52 unit tests pass. First-sync dry run against `ncsync-test/` gave the expected plan. That run found a bug, now fixed: an unchanged root ETag rebuilt the server side from the sync records, which leave out unsynced files. The engine now keeps a separate index of the last full server listing. **Still to do:** the dry run after changes on both sides (the folders are set up for it), and checking the desktop client's per-folder ignore file.
 
 **2. Transfers.** Chunked upload v2, bulk upload, resumable downloads, If-Match.
 

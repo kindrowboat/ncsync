@@ -170,43 +170,54 @@ class WebDavTest {
         assertEquals("/cloud/remote.php/dav/", sent.requestUrl!!.encodedPath)
     }
 
-    @Test fun remoteListerUsesRecordsWhenRootEtagUnchanged() {
+    private fun indexedStore(): InMemoryStateStore {
         val store = InMemoryStateStore()
-        tree.filterKeys { it.isNotEmpty() }.forEach { (p, n) ->
-            store.put(FileRecord(p, n.isDir, n.id, n.etag, 0, n.size, 0))
-        }
+        RemoteLister(dav()).snapshot(store) // first: a full listing, saved as the index
+        return store
+    }
+
+    @Test fun remoteListerFirstListsEverythingAndSavesTheIndex() {
+        val store = InMemoryStateStore()
         val d = dav()
-        val r = RemoteLister(d).snapshot(store, rootEtag = "root1")
+        val r = RemoteLister(d).snapshot(store)
+        assertTrue(r.fullListing)
+        assertEquals(2, d.requestCount) // root ETag, then Depth:infinity
+        assertEquals("root1", store.remoteIndex()!!.rootEtag)
+        assertEquals(5, store.remoteIndex()!!.entries.size)
+    }
+
+    @Test fun remoteListerUsesTheIndexWhenRootEtagUnchanged() {
+        val store = indexedStore()
+        // Only one file has a sync record: the index, not the records, must fill the snapshot.
+        store.put(FileRecord("pic.jpg", false, 105, "f3", 0, 5000, 0))
+        val d = dav()
+        val r = RemoteLister(d).snapshot(store)
         assertEquals(1, d.requestCount)
         assertEquals(5, r.snapshot.size)
     }
 
     @Test fun remoteListerWalksOnlyChangedFolders() {
-        val store = InMemoryStateStore()
-        tree.filterKeys { it.isNotEmpty() }.forEach { (p, n) ->
-            store.put(FileRecord(p, n.isDir, n.id, n.etag, 0, n.size, 0))
-        }
-        // "notes/sub" changed on the server since the last sync, and so did its ancestors.
+        val store = indexedStore()
+        // "notes/sub" changed on the server since the last listing, and so did its ancestors.
         tree["notes/sub/ü.txt"] = tree["notes/sub/ü.txt"]!!.copy(etag = "f2b")
         tree["notes/sub"] = tree["notes/sub"]!!.copy(etag = "s2")
         tree["notes"] = tree["notes"]!!.copy(etag = "n2")
         tree[""] = tree[""]!!.copy(etag = "root2")
         val d = dav()
-        val r = RemoteLister(d).snapshot(store, rootEtag = "root1")
+        val r = RemoteLister(d).snapshot(store)
         assertEquals("f2b", r.snapshot["notes/sub/ü.txt"]!!.etag)
         assertEquals(5, r.snapshot.size)
         assertEquals(1 + 3, d.requestCount) // etag, then root, notes, notes/sub
+        assertEquals("root2", store.remoteIndex()!!.rootEtag)
     }
 
-    @Test fun remoteListerKeepsUnchangedSubtreesFromRecords() {
-        val store = InMemoryStateStore()
-        tree.filterKeys { it.isNotEmpty() }.forEach { (p, n) ->
-            store.put(FileRecord(p, n.isDir, n.id, n.etag, 0, n.size, 0))
-        }
+    @Test fun remoteListerKeepsUnchangedSubtreesFromTheIndex() {
+        val store = indexedStore()
         tree["pic.jpg"] = tree["pic.jpg"]!!.copy(etag = "f3b")
+        tree.remove("notes/sub/ü.txt") // must NOT be noticed: notes' ETag is (wrongly) unchanged here
         tree[""] = tree[""]!!.copy(etag = "root2")
         val d = dav()
-        val r = RemoteLister(d).snapshot(store, rootEtag = "root1")
+        val r = RemoteLister(d).snapshot(store)
         assertEquals(1 + 1, d.requestCount) // etag, root listing; "notes" unchanged, not entered
         assertEquals(setOf("notes", "notes/a b.md", "notes/sub", "notes/sub/ü.txt", "pic.jpg"), r.snapshot.paths)
         assertEquals("f3b", r.snapshot["pic.jpg"]!!.etag)

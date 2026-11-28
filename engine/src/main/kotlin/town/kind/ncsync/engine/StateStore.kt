@@ -19,6 +19,10 @@ interface StateStore {
     fun put(record: FileRecord)
     fun remove(path: RelPath)
 
+    /** The last complete server listing of this pair, if any. */
+    fun remoteIndex(): RemoteIndex?
+    fun putRemoteIndex(index: RemoteIndex)
+
     /** Note that [path] changed at [at] (ms since epoch). */
     fun noteChange(path: RelPath, isDir: Boolean, at: Long, source: ChangeSource)
 
@@ -30,7 +34,18 @@ interface StateStore {
     fun changeCounts(since: Long): List<PathChangeCount>
 }
 
+/**
+ * The server side of a pair as last listed, whole, with the root's ETag at the
+ * time. Separate from the [FileRecord]s: records only cover what has been
+ * synced, the index covers everything the server had.
+ */
+data class RemoteIndex(val rootEtag: String, val entries: List<RemoteEntry>)
+
 class InMemoryStateStore : StateStore {
+    private var index: RemoteIndex? = null
+    @Synchronized override fun remoteIndex() = index
+    @Synchronized override fun putRemoteIndex(index: RemoteIndex) { this.index = index }
+
     private val records = linkedMapOf<RelPath, FileRecord>()
     private val byId = hashMapOf<Long, RelPath>()
 

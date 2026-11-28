@@ -85,7 +85,12 @@ object ServerProbe {
             header("Accept", "application/json")
         }.build()
         http.newCall(req).execute().use { r ->
-            if (!r.isSuccessful) throw DavException(r.code, "GET $path: HTTP ${r.code}")
+            if (!r.isSuccessful) {
+                val hint = if (r.code == 401) " (not signed in: check the login name and app password)" else ""
+                val said = r.body?.string()?.let { Regex("<message>(.*?)</message>|\"message\":\"(.*?)\"").find(it) }
+                    ?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() }?.let { ": $it" } ?: ""
+                throw DavException(r.code, "GET ${path.substringBefore('?')}: HTTP ${r.code}$hint$said")
+            }
             return JSONObject(r.body!!.string())
         }
     }
@@ -294,34 +299,42 @@ private fun Element.child(ns: String, local: String): Element? = children(ns, lo
 
 /**
  * The remote side of one folder pair: a full listing when needed, and the
- * cheap "has anything changed?" path otherwise.
+ * cheap "has anything changed?" path otherwise. Works from the store's
+ * [RemoteIndex] (the last complete listing), never from the sync records,
+ * which leave out whatever hasn't been synced yet.
  */
 class RemoteLister(private val dav: WebDav) {
     /**
-     * A full snapshot of the server side, as cheaply as the records allow.
-     * - Root ETag unchanged: nothing on the server changed; rebuild the
-     *   snapshot from the records (one request).
-     * - Otherwise, with records: walk down only into folders whose ETag changed,
-     *   and fill the unchanged folders from the records.
-     * - No records (first sync): one full listing.
+     * A complete snapshot of the server side, as cheaply as the last listing allows,
+     * saved back to the store as the new index.
+     * - No index yet: one full listing.
+     * - Root ETag unchanged: nothing changed; the index is the snapshot (one request).
+     * - Otherwise: walk down only into folders whose ETag changed, and keep the
+     *   index's entries for the folders that didn't.
+     * The root ETag is read *before* listing, so a change made during the listing
+     * shows up as a changed ETag next time rather than being missed.
      */
-    fun snapshot(store: StateStore, rootEtag: String?, parallelism: Int = 4): RemoteSnapshotResult {
-        val records = store.allRecords()
-        if (records.isEmpty() || rootEtag == null)
-            return RemoteSnapshotResult(remoteSnapshot(dav.listAll(parallelism)), fullListing = true, rootEtag = dav.etag())
+    fun snapshot(store: StateStore, parallelism: Int = 4): RemoteSnapshotResult {
+        val index = store.remoteIndex()
         val now = dav.etag() ?: throw DavException(404, "the pair root is gone from the server")
-        if (now == rootEtag)
-            return RemoteSnapshotResult(remoteSnapshot(records.map(::fromRecord)), fullListing = false, rootEtag = now)
-
-        val listed = dav.walk(parallelism) { d -> store.record(d.path)?.let { it.isDir && it.etag == d.etag } != true }
-        val listedPaths = listed.map { it.path }.toHashSet()
-        // Folders that came back with an unchanged ETag weren't entered: keep their records.
-        val unchangedDirs = listed.filter { d -> d.isDir && store.record(d.path)?.let { it.isDir && it.etag == d.etag } == true }
-        val kept = records.filter { r -> r.path !in listedPaths && unchangedDirs.any { r.path.isAtOrUnder(it.path) && r.path != it.path } }
-        return RemoteSnapshotResult(remoteSnapshot(listed + kept.map(::fromRecord)), fullListing = false, rootEtag = now)
+        val result = when {
+            index == null -> RemoteSnapshotResult(remoteSnapshot(dav.listAll(parallelism)), fullListing = true, rootEtag = now)
+            index.rootEtag == now -> RemoteSnapshotResult(remoteSnapshot(index.entries), fullListing = false, rootEtag = now)
+            else -> {
+                val old = index.entries.associateBy { it.path }
+                fun unchanged(d: RemoteEntry) = old[d.path]?.let { it.isDir && it.fileId == d.fileId && it.etag == d.etag } == true
+                val listed = dav.walk(parallelism) { !unchanged(it) }
+                val listedPaths = listed.map { it.path }.toHashSet()
+                val unchangedDirs = listed.filter { it.isDir && unchanged(it) }.map { it.path }
+                val kept = index.entries.filter { e ->
+                    e.path !in listedPaths && unchangedDirs.any { e.path.isAtOrUnder(it) && e.path != it }
+                }
+                RemoteSnapshotResult(remoteSnapshot(listed + kept), fullListing = false, rootEtag = now)
+            }
+        }
+        store.putRemoteIndex(RemoteIndex(now, result.snapshot.byPath.values.toList()))
+        return result
     }
-
-    private fun fromRecord(r: FileRecord) = RemoteEntry(r.path, r.isDir, r.fileId, r.etag, r.remoteMtime, r.localSize)
 }
 
-data class RemoteSnapshotResult(val snapshot: Snapshot<RemoteEntry>, val fullListing: Boolean, val rootEtag: String?)
+data class RemoteSnapshotResult(val snapshot: Snapshot<RemoteEntry>, val fullListing: Boolean, val rootEtag: String)
