@@ -1,6 +1,6 @@
 # ncsync: two-way Nextcloud folder sync for Android
 
-*Plan drafted 2026-11-27. Personal / F-Droid app. Server: share.mayfirst.org (hosted by May First, Nextcloud 33.0.9).*
+*Plan drafted 2026-11-27. Personal / F-Droid app. Works with any Nextcloud server the user names at setup. Ko-op's server, used for the spikes and manual tests, is share.mayfirst.org (hosted by May First, Nextcloud 33.0.9).*
 
 ## Goal
 
@@ -8,11 +8,21 @@ Keep a set of folder pairs (phone folder ↔ Nextcloud folder) in two-way sync. 
 
 Why build it: FolderSync works but is slow, because it rescans everything. The official Nextcloud app's two-way sync is reported to be unreliable (unverified; one report is that it misses local changes). Neither listens for server push.
 
-## What we know about the server
+## Servers
+
+- **No server is assumed.** The user enters their server's address when setting up, and Login Flow v2 runs against that server. Nothing in the app hardcodes May First. Several accounts or servers can be added later, each folder pair belonging to one.
+- **Detect, don't assume.** At sign-in, and again now and then, the app reads the server's capabilities and probes what it needs. It uses the fast path when one is there and falls back when it isn't:
+  - no `notify_push`: rely on ETag checks (periodic, and on every local trigger)
+  - `Depth:infinity` refused: run a parallel `Depth:1` walk
+  - no `SEARCH`: re-list the parent folders
+  - no bulk upload or chunked upload v2: plain `PUT`
+- Manual tests run against share.mayfirst.org, in their own top-level folder `ncsync-test/`, away from `Notes` and other real data.
+
+## What we know about Ko-op's server (share.mayfirst.org)
 
 - **Client Push (`notify_push`) is running and works with an app password** (confirmed in spike 0a). Capabilities: types `files, activities, notifications`, websocket `wss://share.mayfirst.org/push/ws`, plus a `pre_auth` endpoint.
 - Nextcloud 33, so we have chunked upload v2, the bulk upload endpoint, file IDs and folder ETag propagation.
-- We can't install anything server-side. Everything has to work with what May First runs.
+- We can't install anything server-side. Everything has to work with what the server already runs, which is true of most hosted Nextcloud.
 
 ## Design
 
@@ -85,7 +95,7 @@ Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database)
 
 **2. Transfers.** Chunked upload v2, bulk upload, resumable downloads, If-Match.
 
-**3. Android shell.** Login Flow v2, folder-pair setup, the all-files permission, manual "sync now" and a sync log screen.
+**3. Android shell.** Server address entry and Login Flow v2, folder-pair setup, the all-files permission, manual "sync now" and a sync log screen.
 
 **4. Triggers.** Idle mode (content trigger + periodic job), then live mode (foreground service, push, observers).
 
