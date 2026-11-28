@@ -1,0 +1,210 @@
+# ncsync: two-way Nextcloud folder sync for Android
+
+*Plan drafted 2026-11-27. Personal / F-Droid app. Server: share.mayfirst.org (hosted by May First, Nextcloud 33.0.9).*
+
+## Goal
+
+Keep a set of folder pairs (phone folder ↔ Nextcloud folder) in two-way sync. Sync only when something changes, on either side, rather than on a timer. Handle a mix of small text files (such as an Obsidian vault) and large media.
+
+Why build it: FolderSync works but is slow, because it rescans everything. The official Nextcloud app's two-way sync is reported to be unreliable (unverified; one report is that it misses local changes). Neither listens for server push.
+
+## What we know about the server
+
+- **Client Push (`notify_push`) is running and works with an app password** (confirmed in spike 0a). Capabilities: types `files, activities, notifications`, websocket `wss://share.mayfirst.org/push/ws`, plus a `pre_auth` endpoint.
+- Nextcloud 33, so we have chunked upload v2, the bulk upload endpoint, file IDs and folder ETag propagation.
+- We can't install anything server-side. Everything has to work with what May First runs.
+
+## Design
+
+### Change detection: remote
+
+1. **Push:** a WebSocket to `/push/ws`. Send the username, then the app password, then `listen notify_file_id`. Messages are `notify_file` (something changed for this user) or `notify_file_id [ids]` (these file IDs changed).
+2. **ETag walk:** when a push message arrives, or when the socket isn't running, do `PROPFIND Depth:1` on each synced root and go down only into folders whose ETag changed. When nothing changed, that's one tiny request per root.
+3. **File-ID lookup:** IDs from push that aren't in the state DB are resolved with one batched WebDAV `SEARCH` on `oc:fileid` (spike 0c). `Depth:infinity` works on May First and is the fast full listing. The sync-token REPORT does *not* work for files (415), so it's out.
+
+### Change detection: local
+
+- **Main idea, needs testing (spike 0b):** register a WorkManager / JobScheduler *content URI trigger* on `MediaStore.Files` (external). On Android 11+, file writes on shared storage go through the FUSE layer, which tells MediaProvider. If that holds for any file (not just media), Android wakes the app on local changes **without a foreground service**. That would be the battery-friendly path to instant local sync.
+- **While live mode is on:** per-folder `FileObserver`s for low latency, debounced by about 2 seconds.
+- **Always:** a cheap safety-net scan (mtime + size against the state database) on each sync run, plus a periodic WorkManager job (every 15 minutes or more).
+- Permission: "All files access" (`MANAGE_EXTERNAL_STORAGE`). That's fine for F-Droid or sideloading.
+
+### Run modes
+
+- **Live:** a foreground service holds the push socket and the observers. It's on when the app is open, when charging, or by a toggle.
+- **Idle:** no service. The content trigger handles local changes, and a periodic job does the remote ETag check. Push isn't heard while idle, so remote changes arrive within about 15 minutes. That's the trade-off.
+- **Extras:** a quick-settings "sync now" tile and a persistent status notification in live mode.
+
+### Sync engine (pure Kotlin, testable on the JVM)
+
+- A three-way state record per file: path, file ID, ETag, mtime, size and an optional hash, as of the last sync. Each side is compared with that record, never with the other side directly.
+- Each file pair is classified as one of: unchanged / local-only change / remote-only change / both changed / new / deleted / moved (matched by file ID on the remote side, by size+mtime+name on the local side).
+- **Conflicts:**
+  - Text files: three-way merge against a stored base copy.
+  - Other files: keep both, as `name (conflict YYYY-MM-DD device).ext`.
+  - Uploads use `If-Match: <etag>`, and a 412 response becomes a conflict.
+- **Safety:**
+  - Remote deletes go to Nextcloud's trash.
+  - Local deletes move to an app trash folder for N days.
+  - A mass-delete limit pauses the sync and asks before going ahead.
+  - The first sync of a new folder pair is a dry run with a preview.
+
+### Transfers
+
+- Small files: the bulk upload endpoint (many files per request) and parallel requests (about 4–8).
+- Large files: chunked upload v2 (`/remote.php/dav/uploads/…`), resumable after interruption. Downloads resume with HTTP Range into a temp file, then an atomic rename.
+- Stream everything; never hold a whole file in memory.
+- Don't hash large files by default. mtime + size + ETag is enough, with an optional hash setting per folder pair.
+- Constraints per folder pair: Wi-Fi only, charging only, max file size, and ignore rules (see [Ignore rules](#ignore-rules)).
+
+### Ignore rules
+
+*Ko-op's decision, 2026-11-28.*
+
+- **Nothing is hardcoded.** The app ships with no built-in ignore list. Every ignore rule is one the user chose. Files named in the spikes (`.obsidian/workspace*.json`, plugin `data.json`, `config/logs/`, `*.foldersync.old`, `.trash/`) are only examples of what a user might pick, never defaults.
+- **Stored locally by default.** A new rule lives in the app's own database and affects only this device.
+- **Optionally shared with other syncers**, chosen per rule:
+  - `.ncsync_ignore` in the Nextcloud folder pair's root: a plain pattern file other ncsync installs read too.
+  - The Nextcloud desktop client's ignore file, so the desktop client skips it as well. (To verify: the desktop client reads a per-folder `.sync-exclude.lst`; check the format and whether a server-side copy is picked up.)
+- **A picker sorted by how often files change.** The app counts changes per path (from push messages, the content trigger and scans) in the state DB. The picker lists files and folders by edit frequency, most frequent first, with how often each changed recently. Tap one, choose the pattern (this file, this folder, this extension), and choose where to save the rule: this device, `.ncsync_ignore`, or the desktop client's ignore file.
+
+### Stack
+
+Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database), WorkManager, kotlinx.coroutines. Login uses Nextcloud Login Flow v2, so the app gets its own app password; we never type the main password. Tests run against a local Nextcloud in Docker.
+
+## Milestones
+
+**0. Spikes (prove the risky parts first)**
+- 0a. Sign in to `/push/ws` with an app password and log events while editing files on the web.
+  - Confirm `notify_file_id` works.
+  - See how long the socket stays up on mobile data and in Doze (Android's deep-sleep mode).
+- 0b. Content URI trigger on `MediaStore.Files`: does it fire when Obsidian saves a `.md` file? How quickly? When the app has been killed?
+- 0c. Time the root-ETag `PROPFIND` and a full listing of a real folder pair. Test the sync-token REPORT on NC 33.
+
+**1. Sync engine core.** State DB, classification, the action plan and dry-run output. Unit tests plus integration tests against Docker Nextcloud.
+
+**2. Transfers.** Chunked upload v2, bulk upload, resumable downloads, If-Match.
+
+**3. Android shell.** Login Flow v2, folder-pair setup, the all-files permission, manual "sync now" and a sync log screen.
+
+**4. Triggers.** Idle mode (content trigger + periodic job), then live mode (foreground service, push, observers).
+
+**5. Conflicts and safety.** Text merge, conflict copies, trash, the mass-delete limit.
+
+**6. Polish.** Quick-settings tile, per-pair constraints, battery and data stats, F-Droid build.
+
+## Spike results
+
+### 0a: push socket (2026-11-27, desktop, spikes/push_probe.py)
+
+Ko-op edited files first. Then Claude made timed changes in a synced test folder, through the desktop client: create, edit, nested create, rename, a burst of 20 files, an 8 MB file, a file delete and a folder delete. Every change produced a `notify_file_id` message.
+
+- **Latency:** messages arrived about 3–25 s after the local write, and that includes the desktop client's upload. They come in steps of about 21 s, so the server seems to batch them. Expect remote changes to show up within roughly 20 s.
+- **Batching:** the 20-file burst came as one message with all 20 new IDs. Good.
+- **Ancestors included:** each message lists the changed item plus its parent folders (the test folder, `hands`, and what looks like the root), because folder ETags change too. Repeated ancestors are sometimes left out.
+- **Renames keep the file ID.** The rename message carried the same ID as the original file, so moves can be detected by ID.
+- **Deletes report only the parent folder's ID, never the deleted item's.** Deleting `sub/b.md` sent the `sub` folder's ID, and deleting the whole folder sent only its ancestors. So on any message the app has to re-list the folders named in it (`PROPFIND Depth:1`) and compare with the state DB, not just fetch the listed IDs.
+- **Our own uploads will echo back.** The app has to recognise its own changes (matching ETag/file ID after an upload) and skip them.
+- **Connection:** one connection, with server pings answered, stayed up for the whole test (about 11 min) with no drop. Longer sessions and mobile/Doze are still untested.
+- Which ID is which folder was worked out from the timing and order, not looked up on the server.
+
+**Design consequence:** on a push message, look up each ID in the state DB, re-list the known folders among them (`Depth:1`) and diff. Unknown IDs are new items, found through their parent's listing. A full ETag walk is only needed after reconnecting, when messages may have been missed.
+
+### 0b: local change trigger (2026-11-28, emulator, Android 16 / API 36, spikes/trigger-probe)
+
+The probe app registers a one-shot JobScheduler content-URI trigger on `MediaStore.Files` (external, with descendants), logs every wake, and re-arms. It has all-files access. Timed changes were made by `adb shell` (spikes/trigger_test.sh) and then by an ordinary app (the probe writing through `java.io.File`). Both gave the same results.
+
+| Change | Woke the app? | Delay |
+|---|---|---|
+| Create file (`.md`, `.txt`, `.jpg`, 20 MB `.bin`) | yes | 0.1–0.5 s |
+| Atomic save (write `.x.tmp`, rename over `x`) | yes (target + gone tmp) | ~0.5 s |
+| Rename | yes, same MediaStore row ID, new path | ~0.1 s |
+| Delete file / delete folder tree | yes ("row gone" per file) | ~0.1 s |
+| File in hidden `.obsidian/` folder: create | yes | ~0.1 s |
+| **Edit an existing file in place** (append, overwrite, `touch`), any type, including `.jpg`, from adb *or* from an app | **no** | — |
+| `mkdir` on its own | no (folders show up when a file is created in them) | — |
+| Burst of 50 files | yes, all 50, split over 2 jobs | < 1 s |
+| App process killed beforehand | yes. Android cold-started the process to run the job | ~0.25 s |
+| Forced Doze | deferred until Doze ended (about 23 s later here). On a real phone, expect it to wait for the next maintenance window | — |
+| App in the "rare" standby bucket | yes | ~5 s |
+
+Other notes:
+- MediaStore's `date_modified` and `size` read as 0 for these files, so the app has to `stat` files itself and not trust MediaStore metadata.
+- The app's own writes trigger it too, so it has to ignore its own echoes (as with push).
+- Each job gets a list of row URIs. Look them up for the path, and treat "row gone" as deleted or renamed.
+
+**What this means:** the content trigger is a free, instant, survives-process-death signal for **creates, renames, deletes and atomic saves**. It is blind to **in-place edits**. So:
+- Whether it's enough for a vault depends on **how Obsidian on Android saves notes**: atomic or in place. That can only be tested on a real phone with Obsidian (the emulator image has no Play Store).
+- In-place edits need one of these:
+  - `FileObserver` (`CLOSE_WRITE`) while a live-mode process is running, or
+  - an mtime scan of the watched folders. Do one whenever any trigger fires, and on the periodic job.
+- Media from the camera and downloads arrive as new files, so they're well covered.
+
+### 0b on a real phone: Obsidian (2026-11-28, Pixel 8, Android 17 / API 37)
+
+The probe was installed over wireless debugging. Ko-op opened a fresh test vault (`Documents/ncsync-test-vault`) in Obsidian and edited, created, renamed and deleted notes.
+
+- **Edits to an existing note *did* wake the app**, unlike every in-place edit on the emulator. Each Obsidian autosave (every 2–3 s while typing) fired a job for the same MediaStore row, with updated mtime and size. There was no temp-file row, so Obsidian seems to write in place, and this device reports it anyway. Why it differs from the emulator (Android 17 vs 16, or real device vs emulator image) is unknown.
+- **MediaStore mtime and size were real on the phone**, not 0 as on the emulator. Still don't rely on them; `stat` anyway.
+- New note: a row appears straight away (0 B), then updates as you type.
+- Rename keeps the row ID, with the new path. That's good for move detection.
+- **Obsidian's delete moves the note to `.trash/`** (its default setting), so it arrives as a rename into `.trash`. Decide whether `.trash` syncs or counts as a delete.
+- `.obsidian/workspace-mobile.json` changes on almost every action. A likely pick in the [ignore picker](#ignore-rules); not hardcoded.
+- Other apps' changes elsewhere on shared storage also wake the app. The job must filter by watched folders, and that costs a little battery.
+
+**Unplugged follow-up (same day):** phone unplugged and locked, app in the ACTIVE standby bucket.
+- Screen off, not yet dozing: a new note woke the app in about **1.5 s**.
+- In forced deep Doze: the change was noticed (JobScheduler showed `CONTENT_TRIGGER` satisfied, held only by `readyNotDozing: false`; Calendar's and Office's jobs were held the same way). The job ran **the moment Ko-op unlocked**, about 14 min later in this test, batched with other pending URIs. A screen-on keypress from adb didn't end Doze; a real unlock did.
+- An in-place append made from `adb shell` was **not** reported, on the phone either. Obsidian's saves are reported, a plain shell write isn't. Other editors may behave like the shell, which is another reason to keep the mtime scan.
+- Doze holds network too, so a delay until unlock or the next maintenance window costs nothing in practice: the upload couldn't happen sooner anyway. Make sure the job does the scan and queues the upload, and that the upload starts once the network is allowed.
+
+**Decision for local detection:** use the content trigger as the main signal. It's instant and works with the process dead. Keep the mtime scan on each wake and on the periodic job as a safety net, since the emulator shows in-place edits can be missed on some Android builds. `FileObserver` becomes optional for live mode, not required.
+
+### 0c: listings, sync-token, file-ID lookup (2026-11-28, laptop on home Wi-Fi, spikes/propfind_probe.py)
+
+A read-only script made timed WebDAV requests over one keep-alive HTTPS connection, with an app password. Folders: `Notes` (the Obsidian vault: 1,421 files in 199 folders), `InstantUpload` (721 photos in one folder, 2.5 GB) and the small test vault. Log in `spikes/propfind_probe.log`.
+
+**"Has it changed?" checks** (median of 5):
+
+| Request | Account root | Notes | InstantUpload | test vault |
+|---|---|---|---|---|
+| `PROPFIND Depth:0` (ETag only) | 272 ms | 223 ms | 261 ms | 255 ms |
+| `PROPFIND Depth:1` (ETag only) | 263 ms | 316 ms (17 KB) | 249 ms | 249 ms |
+
+Every request costs about **0.25 s**, almost all of it round trip and server time, whatever the size. So the number of requests matters, not their size.
+
+**Full listings** (ETag, file ID, mtime, size, type):
+
+| Method | Notes (1,620 entries) | InstantUpload (722) |
+|---|---|---|
+| Depth:1 walk, one folder at a time | 200 requests, **57.2 s** | 2 requests, 0.84 s |
+| Depth:1 walk, 4 in parallel | 200 requests, **13.3 s** | 0.98 s |
+| **`PROPFIND Depth:infinity`** | 1 request, **1.55 s**, 745 KB | 1 request, 0.64 s, 310 KB |
+
+- **May First allows `Depth:infinity`.** Nextcloud can turn it off, so the app must fall back to a parallel Depth:1 walk if it gets a 403 or 400.
+- About 460 bytes per entry, so even a 10,000-file pair is about 5 MB. That's fine on Wi-Fi, but worth avoiding on mobile data when one folder changed.
+
+**Sync-token REPORT: no.** `PROPFIND` for `{DAV:}sync-token` on a files folder returns 404 for that property. `REPORT sync-collection` returns **415** with `Sabre\DAV\Exception\ReportNotSupported`: "not supported on this url". This matches what the Obsidian plugin found. Drop it from the design.
+
+**File-ID lookup: yes.** WebDAV `SEARCH` (basicsearch on `/remote.php/dav/`, scope `/files/<user>`, `oc:fileid eq N`) found every ID tried, files and folders, in **240–360 ms**, and the path matched the listing. **Several IDs OR'd together in one SEARCH** also work: 5 push-log IDs in one request (306 ms) gave 4 hits. The miss was `39143651`, the ID 0a guessed was the account root. The root may sit outside the search scope, or the guess was wrong. Either way, the app learns the root's ID from its own `PROPFIND` and never has to look it up.
+
+**The mystery 5-minute push message** from 0a (`[49373415, 49373455]`) is `Notes/.obsidian/plugins/tasknotes-google-tasks/data.json` and its folder: the TaskNotes Google Tasks plugin saves its data every 5 minutes on the desktop. That's the kind of file the [ignore picker](#ignore-rules) should surface at the top. The root cause is the plugin saving after every sync, even with no changes; a fix is handed off separately. Since 09:45 on 2026-11-28 the plugin's syncs have been failing, and Logstravaganza writes each error into `config/logs/console-log.<device>.<date>.md`, so that log churns every 5 minutes too, and FolderSync has left `*.foldersync.old` conflict copies of it about every 15 minutes. A log that only grows on one side is a good test case: ncsync must not call it a conflict.
+
+**Correction to 0a:** the push log shows the connection *did* drop once, after 1,137 s (about 19 min), with "socket closed", and reconnected in 10 s. The "no drop for 11 min" above was true for the timed test only. So reconnects are normal, and each one has to be followed by a catch-up check.
+
+**Design consequence (remote detection):**
+1. **On a push message:** look each ID up in the state DB.
+   - Known folders: re-list them with `Depth:1`, which catches deletes.
+   - Known files: fetch their props, or re-list their folder.
+   - Unknown IDs: resolve them all in **one batched `SEARCH`**. That gives their paths directly; ignore any outside a synced pair.
+2. **Catch-up** (after a reconnect, on the periodic job, at app start): `Depth:0` on each pair root (0.25 s each). If the ETag changed, walk down only the changed folders with `Depth:1`. If that walk would take more than a few requests, or on a first sync, use one `Depth:infinity` instead.
+3. **No sync-token.** It's gone from the design.
+
+## Open questions
+
+- Does the trigger catch in-place edits on older Android versions, or is that new? This only matters if the app is meant for other phones.
+- Should Obsidian's `.trash/` sync, or count as a delete?
+
+- Do May First's terms say anything about long-lived push connections or request rates? (Probably fine, since the desktop client uses push too.)
+- Which folder pairs come first? A vault, a camera folder, documents?
+- Should we use Nextcloud's GPL `android-library` or a small WebDAV client of our own? Leaning towards our own, since we need only a few endpoints and want control over streaming.

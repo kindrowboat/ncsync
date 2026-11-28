@@ -1,0 +1,9 @@
+# Logs from the spikes name private folders and files on the server
+*.log
+__pycache__/
+# Android/Gradle build output and the local SDK path
+.gradle/
+build/
+local.properties
+*.apk
+.idea/

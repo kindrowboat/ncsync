@@ -1,0 +1,24 @@
+09:58:51.151  == phase A: app in background (process alive)
+09:58:51.207  A1 mkdir vault-test
+09:58:57.227  A2 create note.md
+09:59:03.242  A3 append to note.md
+09:59:09.270  A4 atomic save (tmp + rename over)
+09:59:15.296  A5 rename note.md -> renamed.md
+09:59:21.325  A6 file in hidden .obsidian folder
+09:59:27.337  A7 edit file in hidden folder
+09:59:33.382  A8 delete renamed.md
+09:59:39.608  A9 burst: 50 files
+09:59:48.113  A10 20 MB file
+09:59:56.118  == phase B: app process killed
+09:59:58.188  B0 process alive? no
+09:59:58.206  B1 create killed.md with process dead
+10:00:08.243  B2 process alive? 4868
+10:00:08.245  == phase C: forced Doze (deep idle)
+10:00:08.357  C0 forced idle: IDLE
+10:00:08.388  C1 create doze.md while idle
+10:00:28.432  C2 left idle
+10:00:38.434  == phase D: app in 'rare' standby bucket
+10:00:38.486  D0 bucket: 40
+10:00:38.504  D1 create rare.md
+10:00:53.671  E1 cleanup: delete vault-test
+10:00:59.673  done
