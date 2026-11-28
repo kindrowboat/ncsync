@@ -1,0 +1,196 @@
+package town.kind.ncsync.devcli
+
+import okhttp3.OkHttpClient
+import town.kind.ncsync.engine.Account
+import town.kind.ncsync.engine.DryRun
+import town.kind.ncsync.engine.FileRecord
+import town.kind.ncsync.engine.IgnoreFile
+import town.kind.ncsync.engine.IgnoreRule
+import town.kind.ncsync.engine.IgnoreRules
+import town.kind.ncsync.engine.InMemoryStateStore
+import town.kind.ncsync.engine.LocalScanner
+import town.kind.ncsync.engine.Records
+import town.kind.ncsync.engine.RemoteLister
+import town.kind.ncsync.engine.ServerProbe
+import town.kind.ncsync.engine.SyncEngine
+import town.kind.ncsync.engine.WebDav
+import town.kind.ncsync.engine.localSnapshot
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.util.concurrent.TimeUnit
+import kotlin.system.exitProcess
+
+/**
+ * A tool for the hand-run server tests. Read-only: it never writes to the
+ * server or to the local folder. The only file it writes is the state file
+ * you name with --state, and only with the `baseline` command.
+ *
+ * The app password comes from NCSYNC_APP_PASSWORD, or is asked for at a
+ * hidden prompt. It is never printed or saved.
+ */
+private const val USAGE = """ncsync-dev: read-only checks of the sync engine against a real server.
+
+  ncsync-dev probe    [--server URL] [--user LOGIN]
+  ncsync-dev dry-run  [--server URL] [--user LOGIN] --remote FOLDER --local DIR [--state FILE] [--ignore PATTERN]... [--ignore-file FILE]
+  ncsync-dev baseline [--server URL] [--user LOGIN] --remote FOLDER --local DIR --state FILE [--ignore ...]
+
+  --server, --user  asked for at a prompt when left out. There is no default server.
+  --remote   a folder in your Nextcloud files, e.g. ncsync-test (required; the account root is refused)
+  --state    the records of the last sync. dry-run reads it if given; baseline writes it,
+             recording every path that already matches on both sides.
+  --ignore   an ignore pattern (repeatable). --ignore-file reads one pattern per line.
+"""
+
+fun main(args: Array<String>) {
+    if (args.isEmpty() || args[0] in setOf("-h", "--help", "help")) { print(USAGE); return }
+    val cmd = args[0]
+    val opts = parse(args.drop(1))
+    fun need(k: String) = opts[k]?.firstOrNull() ?: fail("missing --$k")
+
+    if (cmd !in setOf("probe", "dry-run", "baseline")) fail("unknown command: $cmd\n\n$USAGE")
+    if (cmd != "probe" && need("remote").trim('/').isEmpty()) fail("--remote must name a folder, not the account root")
+    val account = Account(opts["server"]?.firstOrNull() ?: ask("Server address: "),
+        opts["user"]?.firstOrNull() ?: ask("Login name: "), password())
+    val http = OkHttpClient.Builder().readTimeout(120, TimeUnit.SECONDS).build()
+    try {
+        val t0 = System.nanoTime()
+        val info = ServerProbe.detect(http, account)
+        if (cmd == "probe") {
+            println("server:       ${account.server}")
+            println("product:      ${info.productName ?: "?"} ${info.version ?: "?"}")
+            println("DAV user ID:  ${info.userId}${if (info.userId != account.loginName) "  (differs from the login name)" else ""}")
+            println("push:         ${info.pushWebSocket ?: "not available (will rely on ETag checks)"}")
+            println("bulk upload:  ${if (info.bulkUpload) "yes" else "no"}")
+            println("chunking v2:  ${if (info.chunkingV2) "yes" else "no"}")
+            return
+        }
+        val remoteRoot = need("remote").trim('/')
+        val localRoot = Paths.get(need("local")).toAbsolutePath().normalize()
+        val stateFile = opts["state"]?.firstOrNull()?.let { Paths.get(it) }
+        if (cmd == "baseline" && stateFile == null) fail("baseline needs --state FILE")
+
+        val rules = buildList {
+            opts["ignore"].orEmpty().forEach { add(IgnoreRule(it)) }
+            opts["ignore-file"].orEmpty().forEach { f ->
+                val parsed = IgnoreFile.parse(Files.readString(Paths.get(f)))
+                parsed.unsupported.forEach { System.err.println("ignore file $f: unsupported line skipped: $it") }
+                parsed.patterns.forEach { add(IgnoreRule(it)) }
+            }
+        }
+
+        val store = InMemoryStateStore()
+        var rootEtag: String? = null
+        if (cmd == "dry-run" && stateFile != null && Files.exists(stateFile)) {
+            rootEtag = StateFile.read(stateFile, store)
+            println("state: ${store.allRecords().size} records from $stateFile")
+        }
+
+        val dav = WebDav(http, account, info.userId, remoteRoot)
+        if (dav.stat() == null) fail("no folder '$remoteRoot' on the server")
+        val t1 = System.nanoTime()
+        val remote = RemoteLister(dav).snapshot(store, rootEtag)
+        val t2 = System.nanoTime()
+        val local = localSnapshot(LocalScanner.scan(localRoot))
+        val t3 = System.nanoTime()
+        println("server: ${account.server}, folder /$remoteRoot: ${remote.snapshot.size} entries" +
+            " (${if (remote.fullListing) "full listing" else "from ETags and records"}, ${dav.requestCount} requests, ${ms(t2 - t1)}" +
+            "${if (dav.depthInfinityRefused) ", Depth:infinity refused" else ""})")
+        println("local:  $localRoot: ${local.size} entries (${ms(t3 - t2)})")
+        println("rules:  ${if (rules.isEmpty()) "no ignore rules" else rules.joinToString { it.pattern }}")
+        println()
+
+        val plan = SyncEngine(store, IgnoreRules(rules)).plan(local, remote.snapshot)
+        if (cmd == "dry-run") {
+            print(DryRun.format(plan))
+            println()
+            println("(sign-in and probe ${ms(t1 - t0)}, total ${ms(System.nanoTime() - t0)})")
+        } else {
+            // Record every path that already agrees: unchanged ones, and new-on-both-sides that match.
+            val agreed = plan.classification.changes.filter {
+                it is town.kind.ncsync.engine.Change.Unchanged ||
+                    (it is town.kind.ncsync.engine.Change.NewBoth && it.same)
+            }.map { it.path }
+            val out = InMemoryStateStore()
+            for (p in agreed) out.put(Records.of(local[p]!!, remote.snapshot[p]!!))
+            StateFile.write(stateFile!!, out.allRecords(), remote.rootEtag)
+            println("baseline: wrote ${agreed.size} records to $stateFile")
+            println("left out (not yet the same on both sides): ${plan.classification.changes.size - agreed.size}")
+        }
+    } catch (e: town.kind.ncsync.engine.DavException) {
+        fail("server said: ${e.message}")
+    } catch (e: java.io.IOException) {
+        fail("couldn't reach the server: ${e.message}")
+    } finally {
+        http.dispatcher.executorService.shutdown()
+        http.connectionPool.evictAll()
+    }
+}
+
+private fun ms(nanos: Long) = "%.2f s".format(nanos / 1e9)
+
+private fun ask(prompt: String): String {
+    val console = System.console() ?: fail("no terminal to ask in; pass it as an option")
+    return console.readLine(prompt)?.trim()?.ifEmpty { null } ?: fail("nothing entered")
+}
+
+private fun password(): String {
+    System.getenv("NCSYNC_APP_PASSWORD")?.takeIf { it.isNotEmpty() }?.let { return it }
+    val console = System.console() ?: fail("no terminal for the password prompt; set NCSYNC_APP_PASSWORD in this shell instead")
+    val pw = console.readPassword("App password (hidden): ") ?: fail("no password given")
+    return String(pw).also { pw.fill(' ') }
+}
+
+private fun parse(args: List<String>): Map<String, List<String>> {
+    val out = linkedMapOf<String, MutableList<String>>()
+    var i = 0
+    while (i < args.size) {
+        val a = args[i]
+        if (!a.startsWith("--") || i + 1 >= args.size) fail("bad argument: $a\n\n$USAGE")
+        out.getOrPut(a.removePrefix("--")) { mutableListOf() } += args[i + 1]
+        i += 2
+    }
+    return out
+}
+
+private fun fail(msg: String): Nothing {
+    System.err.println(msg)
+    exitProcess(2)
+}
+
+/** A plain tab-separated dump of records, for testing between runs. Not the app's format. */
+object StateFile {
+    private const val HEADER = "# ncsync-dev state v1"
+
+    fun write(file: Path, records: Collection<FileRecord>, rootEtag: String?) {
+        val lines = mutableListOf(HEADER, "root-etag\t${rootEtag.orEmpty()}")
+        records.sortedBy { it.path }.forEach { r ->
+            lines += listOf(esc(r.path), if (r.isDir) "d" else "f", r.fileId, esc(r.etag), r.localMtime, r.localSize, r.remoteMtime).joinToString("\t")
+        }
+        Files.write(file, lines)
+    }
+
+    /** Loads the records into [store]; returns the recorded root ETag. */
+    fun read(file: Path, store: InMemoryStateStore): String? {
+        val lines = Files.readAllLines(file)
+        require(lines.firstOrNull() == HEADER) { "$file is not an ncsync-dev state file" }
+        var root: String? = null
+        for (line in lines.drop(1)) {
+            val f = line.split('\t')
+            if (f[0] == "root-etag") { root = f.getOrNull(1)?.ifEmpty { null }; continue }
+            store.put(FileRecord(unesc(f[0]), f[1] == "d", f[2].toLong(), unesc(f[3]), f[4].toLong(), f[5].toLong(), f[6].toLong()))
+        }
+        return root
+    }
+
+    private fun esc(s: String) = s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+    private fun unesc(s: String) = buildString {
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '\\' && i + 1 < s.length) {
+                append(when (s[i + 1]) { 't' -> '\t'; 'n' -> '\n'; else -> s[i + 1] }); i += 2
+            } else { append(c); i++ }
+        }
+    }
+}

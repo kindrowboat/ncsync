@@ -1,0 +1,28 @@
+# Manual server tests
+
+The engine's unit tests run on the JVM with no server (`./gradlew :engine:test`). These tests are the other half: read-only checks against a real Nextcloud, run by hand.
+
+## Rules
+
+- Use a folder made for testing, such as `ncsync-test/` at the top of your files. Never point the tool at real data.
+- The tool never writes to the server or to the local folder. It writes one file, the state file, and only when you run `baseline`.
+- Use an app password (Settings → Security → Devices & sessions), not your main password. The tool asks for it at a hidden prompt, or reads `NCSYNC_APP_PASSWORD` from the shell. It never prints or saves it.
+- No server is assumed. The tool asks for the server address and login name if you don't pass `--server` and `--user`.
+
+## Build
+
+```bash
+./gradlew :devcli:installDist
+```
+
+The tool is then `devcli/build/install/ncsync-dev/bin/ncsync-dev`.
+
+## Steps
+
+1. **Probe.** `ncsync-dev probe` shows what the server offers: version, the DAV user ID, push, bulk upload, chunking.
+2. **First-sync dry run.** With a test folder on the server and a different local folder:
+   `ncsync-dev dry-run --remote ncsync-test --local ~/some/local/test-folder`
+   Expect folders to make, uploads for local-only files, downloads for server-only files, "already in sync" for files that match, and a conflict for a file that differs on both sides.
+3. **Baseline.** `ncsync-dev baseline ... --state /tmp/ncsync-test.state` records every path that already matches.
+4. **Change things and dry-run again with `--state`.** Edit, add, delete, and rename/move files on each side, then run `dry-run ... --state /tmp/ncsync-test.state`. Expect each change to be classified (a server-side rename shows as "move on phone", found by file ID) and, if only a few folders changed, the listing to use few requests.
+5. **Ignore rules.** Add `--ignore PATTERN` (repeatable) or `--ignore-file FILE` and check the paths move to the "ignored" section.
