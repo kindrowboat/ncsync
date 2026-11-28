@@ -75,7 +75,7 @@ Why build it: FolderSync works but is slow, because it rescans everything. The o
 - **Stored locally by default.** A new rule lives in the app's own database and affects only this device.
 - **Optionally shared with other syncers**, chosen per rule:
   - `.ncsync_ignore` in the Nextcloud folder pair's root: a plain pattern file other ncsync installs read too.
-  - The Nextcloud desktop client's ignore file, so the desktop client skips it as well. (To verify: the desktop client reads a per-folder `.sync-exclude.lst`; check the format and whether a server-side copy is picked up.)
+  - The Nextcloud desktop client's ignore file, so the desktop client skips it as well. (Checked 2026-11-28 with desktop client 3.16.7: it reads a `.sync-exclude.lst` in any synced folder. Its patterns apply to that folder and the folders under it, in the same format as the global file. The file syncs to the server, so other clients get it too.)
 - **A picker sorted by how often files change.** The app counts changes per path (from push messages, the content trigger and scans) in the state DB. The picker lists files and folders by edit frequency, most frequent first, with how often each changed recently. Tap one, choose the pattern (this file, this folder, this extension), and choose where to save the rule: this device, `.ncsync_ignore`, or the desktop client's ignore file.
 
 ### Stack
@@ -92,7 +92,7 @@ Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database)
 - 0c. Time the root-ETag `PROPFIND` and a full listing of a real folder pair. Test the sync-token REPORT on NC 33.
 
 **1. Sync engine core.** State DB, classification, the action plan and dry-run output. Unit tests on the JVM, plus hand-run tests against a real server.
-- *Status 2026-11-28:* `engine/` and `devcli/` built, 52 unit tests pass. First-sync dry run against `ncsync-test/` gave the expected plan. That run found a bug, now fixed: an unchanged root ETag rebuilt the server side from the sync records, which leave out unsynced files. The engine now keeps a separate index of the last full server listing. **Still to do:** the dry run after changes on both sides (the folders are set up for it), and checking the desktop client's per-folder ignore file.
+- *Status 2026-11-28:* `engine/` and `devcli/` built, 52 unit tests pass. First-sync dry run against `ncsync-test/` gave the expected plan. That run found a bug, now fixed: an unchanged root ETag rebuilt the server side from the sync records, which leave out unsynced files. The engine now keeps a separate index of the last full server listing. Second server run (session 4): after edits, a move and a delete on both sides, the plan was right: download the server edit, "move on phone" for the server-side rename (by file ID), upload again a file deleted on the server but edited on the phone, upload the new local file. The ETag-guided walk took 2 requests with nothing changed and 5 after one edit two folders deep, against 3 for a full listing, so it only pays off in larger trees. **Done.**
 
 **2. Transfers.** Chunked upload v2, bulk upload, resumable downloads, If-Match.
 
