@@ -1,7 +1,9 @@
 package town.kind.ncsync.engine
 
 /**
- * Ignore rules. The engine ships with none: every rule is one the user chose.
+ * Ignore rules. Nothing is ignored unless a rule says so, and every rule can
+ * be deleted. A new folder pair starts with [StartingRules.forNewPair], which
+ * setup copies into the pair's own rules; after that they are the user's.
  *
  * Pattern syntax (a subset of gitignore's, chosen so the same line means the
  * same thing in `.ncsync_ignore` and in the desktop client's file):
@@ -81,6 +83,23 @@ class IgnoreRules(val rules: List<IgnoreRule>) {
     companion object {
         val NONE = IgnoreRules(emptyList())
     }
+}
+
+/**
+ * The rules a new folder pair starts with, all on this device only. They are
+ * copied in at setup and are ordinary rules from then on: the user can delete
+ * them, and the engine never adds them back.
+ */
+object StartingRules {
+    /**
+     * Obsidian's `.trash/` folder (Ko-op's choice, 2026-11-28). A note Obsidian
+     * moves there is gone from the vault, so ncsync sees a delete and sends it
+     * to Nextcloud's trash; the `.trash/` copy stays on this phone. Unanchored,
+     * so it also covers a vault one or more folders inside the pair.
+     */
+    val OBSIDIAN_TRASH = IgnoreRule(".trash/", RuleHome.DEVICE)
+
+    fun forNewPair(): List<IgnoreRule> = listOf(OBSIDIAN_TRASH)
 }
 
 /** A pattern file: `.ncsync_ignore`, or the desktop client's exclude list. */

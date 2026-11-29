@@ -71,7 +71,8 @@ Why build it: FolderSync works but is slow, because it rescans everything. The o
 
 *Ko-op's decision, 2026-11-28.*
 
-- **Nothing is hardcoded.** The app ships with no built-in ignore list. Every ignore rule is one the user chose. Files named in the spikes (`.obsidian/workspace*.json`, plugin `data.json`, `config/logs/`, `*.foldersync.old`, `.trash/`) are only examples of what a user might pick, never defaults.
+- **Nothing is hardcoded.** The engine has no built-in ignore list. Every ignore rule can be deleted. Files named in the spikes (`.obsidian/workspace*.json`, plugin `data.json`, `config/logs/`, `*.foldersync.old`) are only examples of what a user might pick, never defaults.
+- **One starting rule: `.trash/`, on this device** (*Ko-op's choice, 2026-11-28*). Obsidian's trash folder doesn't sync. A new folder pair starts with this one rule (`StartingRules.forNewPair()`), copied in at setup as an ordinary device rule, so the user can delete it and the app never brings it back. A note Obsidian moves to `.trash/` is then gone from the vault, so it syncs as a delete and goes to Nextcloud's trash. Claude chose to leave the pattern unanchored, so it also covers a vault inside a subfolder of the pair. Not yet handled: a pair whose `.trash/` was already synced before the rule existed.
 - **Stored locally by default.** A new rule lives in the app's own database and affects only this device.
 - **Optionally shared with other syncers**, chosen per rule:
   - `.ncsync_ignore` in the Nextcloud folder pair's root: a plain pattern file other ncsync installs read too.
@@ -102,7 +103,8 @@ Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database)
   - *Session 6:* a folder delete now lists the folder again just before (`Depth: infinity`, or the `Depth: 1` walk) and goes ahead only if every entry matches its sync record (paths, kinds, file IDs, file ETags). The `DELETE` then carries no `If-Match`, which leaves a short race window, as with the chunked `MOVE`. File deletes keep `If-Match`. The chunked `MOVE`'s check now compares the file ID as well as the ETag. 84 unit tests pass.
   - **Second `sync-test` on May First (2026-11-28, run-20261128-195323): all checks passed.** The folder delete took 1 `PROPFIND` and 1 `DELETE`. A file added to a folder after the plan made its delete a conflict, with only the `PROPFIND` sent. Both deletes are in the trash bin. `nc:trashbin-original-location` is the path from the user's files with no leading slash (`ncsync-test/sync-test/run-…/gone`), as the test assumed, so the earlier trash failure was only the folder that was never deleted.
   - `Executor.emptyTrash(keepDays = 30)` removes local trash run folders older than N days, judged by the run time in the folder's name, and leaves anything else in the trash alone. 30 days matches Nextcloud's default trash retention; the app's settings will choose it. Not yet called from anywhere.
-  - **Parallel transfers:** the executor runs the plan's transfers (downloads, uploads that replace a file, and the batch of new uploads as one task) `parallelism` at a time, 4 by default. Moves and folders finish before them, and deletes start only after all of them. A 401 still stops the run. The state store must be safe to use from several threads. Unit-tested against the fake server (87 tests pass), but not yet on May First. Within the batch of new uploads, large files and the `PUT` fallbacks still go one at a time. Third `sync-test` on May First (run-20261128-200000), with 4 at a time: all checks passed. Its syncs have only one or two transfers each, though, so it shows nothing broke rather than that parallel transfers help.
+  - **Parallel transfers:** the executor runs the plan's transfers (downloads, uploads that replace a file, and the batch of new uploads as one task) `parallelism` at a time, 4 by default. Moves and folders finish before them, and deletes start only after all of them. A 401 still stops the run. The state store must be safe to use from several threads. Unit-tested against the fake server (87 tests pass), but not yet on May First. Within the batch of new uploads, large files and the `PUT` fallbacks still go one at a time.
+  - *A side effect of the folder-delete check, agreed by Ko-op 2026-11-28:* a server folder holding files the app doesn't sync (no records) becomes a conflict instead of being deleted. That keeps files ncsync never knew about from going to the trash unseen. Third `sync-test` on May First (run-20261128-200000), with 4 at a time: all checks passed. Its syncs have only one or two transfers each, though, so it shows nothing broke rather than that parallel transfers help.
 
 **3. Android shell.** Server address entry and Login Flow v2, folder-pair setup, the all-files permission, manual "sync now" and a sync log screen.
 
@@ -222,7 +224,6 @@ Every request costs about **0.25 s**, almost all of it round trip and server tim
 ## Open questions
 
 - Does the trigger catch in-place edits on older Android versions, or is that new? This only matters if the app is meant for other phones.
-- Should Obsidian's `.trash/` sync, or count as a delete?
 
 - Do May First's terms say anything about long-lived push connections or request rates? (Probably fine, since the desktop client uses push too.)
 - Which folder pairs come first? A vault, a camera folder, documents?

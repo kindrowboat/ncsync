@@ -11,6 +11,19 @@ import kotlin.test.assertTrue
 class IgnoreTest {
     private fun rules(vararg p: String) = IgnoreRules(p.map { IgnoreRule(it) })
 
+    @Test fun startingRulesIgnoreObsidianTrashOnThisDeviceOnly() {
+        val start = StartingRules.forNewPair()
+        assertTrue(start.all { it.home == RuleHome.DEVICE })
+        val r = IgnoreRules(start)
+        assertTrue(r.isIgnored(".trash", true))
+        assertTrue(r.isIgnored(".trash/old note.md", false))
+        assertTrue(r.isIgnored("vault/.trash/old note.md", false))
+        assertFalse(r.isIgnored(".trash", false))
+        assertFalse(r.isIgnored("notes/trash.md", false))
+        // Deleted like any other rule, nothing is left ignoring it.
+        assertFalse(IgnoreRules(start - StartingRules.OBSIDIAN_TRASH).isIgnored(".trash/a.md", false))
+    }
+
     @Test fun noRulesIgnoresNothing() {
         assertFalse(IgnoreRules.NONE.isIgnored(".obsidian/workspace.json", false))
     }
