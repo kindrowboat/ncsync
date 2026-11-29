@@ -116,6 +116,8 @@ Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database)
 
 **4. Triggers.** Idle mode (content trigger + periodic job), then live mode (foreground service, push, observers).
 
+- *Status 2026-11-28, session 9:* **idle mode works on the phone.** `ChangeWorker` is a one-shot WorkManager content-URI trigger on `MediaStore.Files` (5 s quiet, 30 s at most) that queues a sync only when a changed path is inside the pair's folder, then re-arms itself. `PeriodicWorker` queues a sync every 15 minutes. Neither syncs on its own: `SyncWorker.syncNow` keeps one sync per pair (a waiting one absorbs new changes; a running one gets one queued behind it). Tried with the test pair: a change elsewhere on storage was filtered out, and five edits in a row each synced within about a second of the trigger, one of them a move. A sync that ran while Android still blocked the app's network failed with `UnknownHostException`; network errors now retry with WorkManager's backoff (up to 5 tries). The app's own downloads re-trigger one empty sync. Live mode (foreground service, push) is next.
+
 **5. Conflicts and safety.** Text merge, conflict copies, trash, the mass-delete limit.
 
 **6. Polish.** Quick-settings tile, per-pair constraints, battery and data stats, F-Droid build.

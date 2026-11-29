@@ -8,6 +8,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
@@ -17,6 +18,7 @@ import okhttp3.OkHttpClient
 import town.kind.ncsync.data.RoomStateStore
 import town.kind.ncsync.data.RunRow
 import town.kind.ncsync.data.SyncDb
+import town.kind.ncsync.engine.ChangeSource
 import town.kind.ncsync.engine.DryRun
 import town.kind.ncsync.engine.Executor
 import town.kind.ncsync.engine.IgnoreRules
@@ -71,6 +73,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             val plan = SyncEngine(store, IgnoreRules.NONE).plan(
                 localSnapshot(LocalScanner.scan(root.toPath())),
                 RemoteLister(dav).snapshot(store).snapshot,
+                runCatching { ChangeSource.valueOf(inputData.getString(KEY_SOURCE) ?: "") }.getOrDefault(ChangeSource.SCAN),
             )
             val report = Executor(store, transfers, root, trash).run(plan, allowMassDelete)
             val lines = buildList {
@@ -81,6 +84,12 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             }
             log(report.done.size, report.conflicts.size, report.failed.size, report.paused?.files, lines.joinToString("\n"))
             Result.success()
+        } catch (e: java.io.IOException) {
+            // Seen on the phone: a job runs while Android still blocks the app's network
+            // (UnknownHostException). Nothing was done, so WorkManager tries again with backoff.
+            Log.w(TAG, "sync couldn't reach the server, will retry: $e")
+            log(detail = "Couldn't reach the server (${e.javaClass.simpleName}); trying again shortly.")
+            if (runAttemptCount < 5) Result.retry() else Result.failure()
         } catch (e: Exception) {
             Log.w(TAG, "sync failed: $e")
             log(detail = "Stopped: ${e.javaClass.simpleName}: ${e.message}")
@@ -95,14 +104,28 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         private const val TAG = "ncsync"
         private const val KEY_PAIR = "pair"
         private const val KEY_ALLOW_MASS_DELETE = "allowMassDelete"
+        private const val KEY_SOURCE = "source"
 
-        /** Queues a sync of [pairId] now; a sync of the same pair already queued or running is kept. */
-        fun syncNow(context: Context, pairId: Long, allowMassDelete: Boolean = false) {
+        /**
+         * Queues a sync of [pairId]. One pair never has two syncs at once:
+         * - one already waiting will see this change too, so nothing is added;
+         * - one already running may have scanned before this change, so a new
+         *   one is queued to run after it;
+         * - otherwise a new one starts.
+         * A "run it anyway" ([allowMassDelete]) always gets its own run.
+         * Blocks briefly to read WorkManager's state: call it off the main thread.
+         */
+        fun syncNow(context: Context, pairId: Long, allowMassDelete: Boolean = false, source: ChangeSource = ChangeSource.SCAN) {
+            val wm = WorkManager.getInstance(context)
+            val name = "sync-$pairId"
+            val states = runCatching { wm.getWorkInfosForUniqueWork(name).get().map { it.state } }.getOrDefault(emptyList())
+            if (!allowMassDelete && WorkInfo.State.ENQUEUED in states && WorkInfo.State.RUNNING !in states) return
+            val policy = if (WorkInfo.State.RUNNING in states) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.REPLACE
             val req = OneTimeWorkRequestBuilder<SyncWorker>()
-                .setInputData(workDataOf(KEY_PAIR to pairId, KEY_ALLOW_MASS_DELETE to allowMassDelete))
+                .setInputData(workDataOf(KEY_PAIR to pairId, KEY_ALLOW_MASS_DELETE to allowMassDelete, KEY_SOURCE to source.name))
                 .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED))
                 .build()
-            WorkManager.getInstance(context).enqueueUniqueWork("sync-$pairId", ExistingWorkPolicy.KEEP, req)
+            wm.enqueueUniqueWork(name, policy, req)
         }
 
         fun isRunning(context: Context, pairId: Long) =

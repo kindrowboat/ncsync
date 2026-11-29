@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import town.kind.ncsync.data.PairRow
@@ -52,7 +53,10 @@ import java.util.Date
 class PairModel(private val app: Application) : AndroidViewModel(app) {
     private val dao = SyncDb.get(app).dao()
 
-    val pair: StateFlow<PairRow?> = dao.firstPairFlow().stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val pair: StateFlow<PairRow?> = dao.firstPairFlow()
+        // A pair saved before triggers existed gets them now; arming again changes nothing.
+        .onEach { p -> p?.let { Triggers.arm(app, it.id) } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
     val runs: StateFlow<List<RunRow>> = pair.flatMapLatest { p -> p?.let { dao.runsFlow(it.id) } ?: flowOf(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val syncing: StateFlow<Boolean> = pair.flatMapLatest { p ->
@@ -68,15 +72,15 @@ class PairModel(private val app: Application) : AndroidViewModel(app) {
             remote.isEmpty() -> return done("Choose a folder on the server; syncing all your files isn't supported.")
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val err = if (!File(local).isDirectory) "There's no folder at $local." else { dao.insertPair(PairRow(localPath = local, remotePath = remote)); null }
+            val err = if (!File(local).isDirectory) "There's no folder at $local." else { val id = dao.insertPair(PairRow(localPath = local, remotePath = remote)); Triggers.arm(app, id); null }
             launch(Dispatchers.Main) { done(err) }
         }
     }
 
-    fun syncNow(allowMassDelete: Boolean = false) { pair.value?.let { SyncWorker.syncNow(app, it.id, allowMassDelete) } }
+    fun syncNow(allowMassDelete: Boolean = false) { pair.value?.let { p -> viewModelScope.launch(Dispatchers.IO) { SyncWorker.syncNow(app, p.id, allowMassDelete) } } }
 
     /** Forgets the pair and its sync records here. No files are touched on either side. */
-    fun forget() { pair.value?.let { p -> viewModelScope.launch(Dispatchers.IO) { dao.forgetPair(p.id) } } }
+    fun forget() { pair.value?.let { p -> Triggers.disarm(app, p.id); viewModelScope.launch(Dispatchers.IO) { dao.forgetPair(p.id) } } }
 }
 
 @Composable
@@ -113,6 +117,7 @@ fun PairSection(model: PairModel = viewModel()) {
     }
 
     Text("${p.localPath}\n⇄ ${p.remotePath} on the server")
+    Text("Syncs when files in the folder change, and every 15 minutes for changes on the server.", style = MaterialTheme.typography.bodySmall)
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Button(onClick = { model.syncNow() }, enabled = !syncing) { Text(if (syncing) "Syncing…" else "Sync now") }
         OutlinedButton(onClick = { model.forget() }, enabled = !syncing) { Text("Forget pair") }
