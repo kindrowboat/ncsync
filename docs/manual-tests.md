@@ -5,7 +5,7 @@ The engine's unit tests run on the JVM with no server (`./gradlew :engine:test`)
 ## Rules
 
 - Use a folder made for testing, such as `ncsync-test/` at the top of your files. Never point the tool at real data.
-- The tool never writes to the server or to the local folder, except `write-test` (step 6), which writes only to a new folder on the server. It writes one file, the state file, and only when you run `baseline`.
+- The tool never writes to the server or to the local folder, except `write-test` (step 6) and `sync-test` (step 7), which write only to a new folder on the server. It writes one file, the state file, and only when you run `baseline`.
 - Use an app password (Settings → Security → Devices & sessions), not your main password. The tool asks for it at a hidden prompt, or reads `NCSYNC_APP_PASSWORD` from the shell. It never prints or saves it.
 - No server is assumed. The tool asks for the server address and login name if you don't pass `--server` and `--user`.
 
@@ -27,3 +27,4 @@ The tool is then `devcli/build/install/ncsync-dev/bin/ncsync-dev`.
 4. **Change things and dry-run again with `--state`.** Edit, add, delete, and rename/move files on each side, then run `dry-run ... --state /tmp/ncsync-test.state`. Expect each change to be classified (a server-side rename shows as "move on phone", found by file ID) and, if only a few folders changed, the listing to use few requests.
 5. **Ignore rules.** Add `--ignore PATTERN` (repeatable) or `--ignore-file FILE` and check the paths move to the "ignored" section.
 6. **Writes.** `ncsync-dev write-test --remote ncsync-test` is the one command that writes to the server. It makes a new `ncsync-test/write-test/run-<time>/` folder and checks plain and chunked uploads (with their ETag preconditions), mtimes, and full and resumed downloads there. It deletes nothing, so clear out `write-test/` by hand afterward. Run it straight in a terminal, not piped, so it can prompt.
+7. **Running the plan.** `ncsync-dev sync-test --remote ncsync-test` makes `ncsync-test/sync-test/run-<time>/` and syncs a temporary local folder with it four times. It checks bulk upload, the IDs and ETags it hands back, a server edit and delete coming down, a folder delete going up with the folder's ETag, the same delete refused when the folder changed after the plan, and that the deletes are in the trash bin. It deletes only inside its run folder, and those deletes go to the trash bin. Run it straight in a terminal, as with `write-test`.

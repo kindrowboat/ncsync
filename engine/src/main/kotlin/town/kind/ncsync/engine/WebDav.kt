@@ -223,6 +223,26 @@ class WebDav(
         }
     }
 
+    /**
+     * Where each item in the user's Nextcloud trash bin came from
+     * (`nc:trashbin-original-location`, relative to the user's files), or null
+     * if the server has no trash bin. Read-only.
+     */
+    fun trashbinOriginalLocations(): List<String>? {
+        val url = account.server.newBuilder().encodedPath("/").apply {
+            (account.server.pathSegments.filter { it.isNotEmpty() } + listOf("remote.php", "dav", "trashbin", userId, "trash", "")).forEach { addPathSegment(it) }
+        }.build()
+        val body = """<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns"><d:prop><nc:trashbin-original-location/></d:prop></d:propfind>"""
+        val req = Request.Builder().url(url).header("Authorization", account.authHeader).header("Depth", "1")
+            .method("PROPFIND", body.toRequestBody(XML)).build()
+        execute(req).use { r ->
+            if (r.code != 207) return null
+            val doc = secureDocumentBuilder().parse(r.body!!.byteStream())
+            val nodes = doc.getElementsByTagNameNS("http://nextcloud.org/ns", "trashbin-original-location")
+            return (0 until nodes.length).map { nodes.item(it).textContent.trim() }
+        }
+    }
+
     /** [rel] as a path in the user's files, as the bulk endpoint wants it: `/Documents/vault/notes/a.md`. */
     internal fun userPath(rel: RelPath): String =
         "/" + (rootSegments + rel.split('/').filter { it.isNotEmpty() }).joinToString("/")

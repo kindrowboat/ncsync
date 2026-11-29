@@ -32,7 +32,7 @@ import kotlin.system.exitProcess
  * The app password comes from NCSYNC_APP_PASSWORD, or is asked for at a
  * hidden prompt. It is never printed or saved.
  */
-private const val USAGE = """ncsync-dev: checks of the sync engine against a real server (read-only except write-test).
+private const val USAGE = """ncsync-dev: checks of the sync engine against a real server (read-only except write-test and sync-test).
 
   ncsync-dev probe    [--server URL] [--user LOGIN]
   ncsync-dev dry-run  [--server URL] [--user LOGIN] --remote FOLDER --local DIR [--state FILE] [--ignore PATTERN]... [--ignore-file FILE]
@@ -41,6 +41,11 @@ private const val USAGE = """ncsync-dev: checks of the sync engine against a rea
   ncsync-dev write-test [--server URL] [--user LOGIN] --remote FOLDER
              WRITES to the server: makes FOLDER/write-test/run-<time>/ and tests uploads and
              downloads there. Deletes nothing. Use a test folder only.
+
+  ncsync-dev sync-test [--server URL] [--user LOGIN] --remote FOLDER
+             WRITES to the server: syncs a temporary local folder with FOLDER/sync-test/run-<time>/
+             a few times (bulk upload, downloads, folder deletes with their ETag). Deletes only
+             inside that run folder; the deletes go to the trash bin. Use a test folder only.
 
   --server, --user  asked for at a prompt when left out. There is no default server.
   --remote   a folder in your Nextcloud files, e.g. ncsync-test (required; the account root is refused)
@@ -55,7 +60,7 @@ fun main(args: Array<String>) {
     val opts = parse(args.drop(1))
     fun need(k: String) = opts[k]?.firstOrNull() ?: fail("missing --$k")
 
-    if (cmd !in setOf("probe", "dry-run", "baseline", "write-test")) fail("unknown command: $cmd\n\n$USAGE")
+    if (cmd !in setOf("probe", "dry-run", "baseline", "write-test", "sync-test")) fail("unknown command: $cmd\n\n$USAGE")
     if (cmd != "probe" && need("remote").trim('/').isEmpty()) fail("--remote must name a folder, not the account root")
     val account = Account(opts["server"]?.firstOrNull() ?: ask("Server address: "),
         opts["user"]?.firstOrNull() ?: ask("Login name: "), password())
@@ -73,6 +78,7 @@ fun main(args: Array<String>) {
             return
         }
         if (cmd == "write-test") { writeTest(http, account, info, need("remote").trim('/')); return }
+        if (cmd == "sync-test") { syncTest(http, account, info, need("remote").trim('/')); return }
         val remoteRoot = need("remote").trim('/')
         val localRoot = Paths.get(need("local")).toAbsolutePath().normalize()
         val stateFile = opts["state"]?.firstOrNull()?.let { Paths.get(it) }
