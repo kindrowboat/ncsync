@@ -34,6 +34,7 @@ import town.kind.ncsync.engine.LocalScanner
 import town.kind.ncsync.engine.RemoteLister
 import town.kind.ncsync.engine.RunPause
 import town.kind.ncsync.engine.ServerProbe
+import town.kind.ncsync.engine.Side
 import town.kind.ncsync.engine.SyncEngine
 import town.kind.ncsync.engine.Transfers
 import town.kind.ncsync.engine.WebDav
@@ -108,6 +109,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             }
             log(report.done.size, report.conflicts.size, report.failed.size, report.paused, lines.joinToString("\n"))
             notifyConflicts(report.resolved.filterIsInstance<Resolution.KeptBoth>())
+            notifyPause(pairId, report.paused)
             Result.success()
         } catch (e: java.io.IOException) {
             // Seen on the phone: a job runs while Android still blocks the app's network
@@ -195,7 +197,41 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             .setContentIntent(open).setAutoCancel(true).build())
     }
 
+    /**
+     * Tells the user a run paused, once per pause: later runs that pause the same way stay quiet, and a run
+     * that isn't paused clears the notification and the memory of it. Tapping it opens the app, where
+     * "Run it anyway" is. One notification per pair, updated in place.
+     */
+    private fun notifyPause(pairId: Long, paused: RunPause?) {
+        val nm = applicationContext.getSystemService(NotificationManager::class.java)
+        val prefs = applicationContext.getSharedPreferences(PAUSE_PREFS, Context.MODE_PRIVATE)
+        val key = "pair-$pairId"
+        val id = PAUSE_NOTE_BASE + pairId.toInt()
+        if (paused == null) {
+            if (prefs.contains(key)) { nm.cancel(id); prefs.edit().remove(key).apply() }
+            return
+        }
+        val kind = when (paused) { is RunPause.MassDelete -> "mass"; is RunPause.EmptySide -> "empty" }
+        if (prefs.getString(key, null) == kind) return
+        nm.createNotificationChannel(NotificationChannel(PAUSE_CHANNEL, "Paused syncs", NotificationManager.IMPORTANCE_DEFAULT))
+        val open = PendingIntent.getActivity(applicationContext, 0, Intent(applicationContext, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val title = when (paused) {
+            is RunPause.MassDelete -> "Sync paused: it would delete many files"
+            is RunPause.EmptySide -> "Sync paused: the ${if (paused.side == Side.LOCAL) "phone" else "server"} folder is ${if (paused.missing) "missing" else "empty"}"
+        }
+        val text = paused.message + " Open ncsync to check, or to run it anyway."
+        // Without the notification permission (Android 13+) this is dropped; the app still shows the pause.
+        nm.notify(id, NotificationCompat.Builder(applicationContext, PAUSE_CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+            .setContentTitle(title).setContentText(paused.message).setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(open).setAutoCancel(true).build())
+        prefs.edit().putString(key, kind).apply()
+    }
+
     companion object {
+        private const val PAUSE_CHANNEL = "paused"
+        private const val PAUSE_PREFS = "pause_notes"
+        private const val PAUSE_NOTE_BASE = 1000
         private const val TRASH_DIR = "ncsync trash"
         private const val CONFLICT_CHANNEL = "conflicts"
         private const val CONFLICT_NOTE_ID = 2
