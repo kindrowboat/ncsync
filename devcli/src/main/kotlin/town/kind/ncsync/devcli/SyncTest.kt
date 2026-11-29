@@ -48,6 +48,7 @@ internal fun syncTest(http0: OkHttpClient, account: Account, info: ServerInfo, r
     val engine = SyncEngine(store, IgnoreRules.NONE)
     val exec = Executor(store, t, root, File(tmp, "trash"))
     var bad = 0
+    var trashedThisRun: Int? = null
     fun pass(s: String) = println("  PASS  $s")
     fun failed(s: String) { bad++; println("  FAIL  $s") }
     fun note(s: String) = println("  INFO  $s")
@@ -144,7 +145,7 @@ internal fun syncTest(http0: OkHttpClient, account: Account, info: ServerInfo, r
                 note("nothing in the trash names $run; ${inTrash.size} item(s) in all, the last few:")
                 inTrash.takeLast(5).forEach { note("  in the trash: \"$it\"") }
             }
-            else -> inTrash.filter { run in it }.forEach { note("in the trash from this run: \"$it\"") }
+            else -> inTrash.filter { run in it }.also { trashedThisRun = it.size }.forEach { note("in the trash from this run: \"$it\"") }
         }
         when {
             inTrash == null -> {}
@@ -156,6 +157,6 @@ internal fun syncTest(http0: OkHttpClient, account: Account, info: ServerInfo, r
     } finally {
         tmp.deleteRecursively()
     }
-    println(if (bad == 0) "\nAll checks passed. Left on the server: /$pairPath/ (and two items in the trash bin)" else "\n$bad check(s) failed. Left on the server: /$pairPath/")
+    println(if (bad == 0) "\nAll checks passed. Left on the server: /$pairPath/ (and ${trashedThisRun?.let { "$it item(s) from this run" } ?: "this run's deletes"} in the trash bin)" else "\n$bad check(s) failed. Left on the server: /$pairPath/")
     if (bad > 0) kotlin.system.exitProcess(1)
 }
