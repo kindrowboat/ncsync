@@ -18,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import town.kind.ncsync.data.SyncDb
 import town.kind.ncsync.engine.ChangeSource
+import town.kind.ncsync.engine.Transfers
 import java.time.Duration
 import java.util.concurrent.TimeUnit
 
@@ -77,11 +78,22 @@ class ChangeWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         val paths = uris.map { pathOf(it) }
         val inPair = paths.filter { it == null || it == pair.localPath || it.startsWith(pair.localPath + "/") }
         // Our own downloads and folders fire the trigger too. A path whose file still
-        // matches its sync record (mtime and size) is that echo, so it alone doesn't
-        // queue a sync. A row that's gone (null) may be a delete, so it always counts.
+        // matches its sync record (mtime and size) is that echo, and so is a download's
+        // part file; neither alone queues a sync. A row that's gone (null) is a delete or
+        // a temporary file (our part files are renamed or deleted when a download ends),
+        // so it counts only if a file we synced is now missing from disk.
         val dao = SyncDb.get(applicationContext).dao()
-        val relevant = uris.isEmpty() || inPair.any { it == null || !isOwnEcho(dao, pairId, pair.localPath, it) }
+        val missing by lazy { anySyncedFileMissing(dao, pairId, pair.localPath) }
+        val verdicts = inPair.map { p ->
+            p to when {
+                p == null -> missing
+                Transfers.isPartFile(p.substringAfterLast('/')) -> false
+                else -> !isOwnEcho(dao, pairId, pair.localPath, p)
+            }
+        }
+        val relevant = uris.isEmpty() || verdicts.any { it.second }
         Log.d(TAG, "change trigger: ${uris.size} uri(s), ${inPair.size} in the pair, relevant=$relevant")
+        verdicts.forEach { (p, r) -> Log.d(TAG, "  ${if (r) "change" else "echo"}: ${p?.removePrefix(pair.localPath + "/") ?: "(row gone)"}") }
         if (relevant) SyncWorker.syncNow(applicationContext, pairId, source = ChangeSource.CONTENT_TRIGGER)
         // Re-arm. This worker is still running, so APPEND queues the next one behind it
         // (REPLACE would cancel this one); the next one waits for the next change.
@@ -95,6 +107,9 @@ class ChangeWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         val f = java.io.File(path)
         return if (rec.isDir) f.isDirectory else f.isFile && f.lastModified() == rec.localMtime && f.length() == rec.localSize
     }
+
+    private fun anySyncedFileMissing(dao: town.kind.ncsync.data.SyncDao, pairId: Long, root: String): Boolean =
+        dao.records(pairId).any { !java.io.File("$root/${it.path}").exists() }
 
     /** The file's path, or null if its row is gone (a delete or the old half of a rename). */
     @Suppress("DEPRECATION")
