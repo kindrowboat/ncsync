@@ -39,11 +39,17 @@ class SyncEngine(
     private val ignore: IgnoreRules,
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
-    fun plan(local: Snapshot<LocalEntry>, remote: Snapshot<RemoteEntry>, source: ChangeSource = ChangeSource.SCAN): Plan {
+    fun plan(
+        local: Snapshot<LocalEntry>, remote: Snapshot<RemoteEntry>, source: ChangeSource = ChangeSource.SCAN,
+        localRootMissing: Boolean = false, remoteRootMissing: Boolean = false,
+    ): Plan {
         val records = store.allRecords()
         val c = Classifier(ignore).classify(local, remote, records)
         noteChanges(c, firstSync = records.isEmpty(), source = source)
-        return Planner.plan(c)
+        // Count only what the sync considers: a wiped folder that still holds an ignored file is still empty.
+        val localKept = local.byPath.values.count { !ignore.isIgnored(it.path, it.isDir) }
+        val remoteKept = remote.byPath.values.count { !ignore.isIgnored(it.path, it.isDir) }
+        return Planner.plan(c).copy(scan = ScanFacts(localKept, remoteKept, localRootMissing, remoteRootMissing))
     }
 
     /**

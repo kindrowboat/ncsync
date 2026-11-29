@@ -22,8 +22,8 @@ data class RunReport(
     val conflicts: List<Action.Conflict>,
     /** Actions that hit an error; the next sync tries them again. */
     val failed: List<Pair<Action, String>>,
-    /** Set when the mass-delete limit stopped the run before it started. */
-    val paused: MassDeletePause? = null,
+    /** Set when a safety check stopped the run before it started. Nothing was done. */
+    val paused: RunPause? = null,
     /** What happened to each path that was changed on both sides (or was a file against a folder). */
     val resolved: List<Resolution> = emptyList(),
 )
@@ -57,8 +57,45 @@ object ConflictNames {
     }
 }
 
-/** The run would delete [files] files, more than [limit]; nothing was done. */
-data class MassDeletePause(val files: Int, val limit: Int)
+/**
+ * When a run would delete too much. A limit that is null is off. A run pauses if it would delete more than
+ * [maxFiles] files, or more than [maxShare] of the pair's synced files; the share rule only applies when at
+ * least [shareFromFiles] files would be deleted, so deleting one of two files doesn't pause.
+ */
+data class DeleteLimits(val maxFiles: Int? = 50, val maxShare: Double? = 1.0 / 3, val shareFromFiles: Int = 10)
+
+/** Why a run did nothing. The caller shows [message] and may offer to run again with the matching override. */
+sealed class RunPause {
+    abstract val message: String
+
+    /** The run would delete [files] files of the pair's [total] synced files, past a limit in [limits]. */
+    data class MassDelete(val files: Int, val total: Int, val limits: DeleteLimits, val byCount: Boolean, val byShare: Boolean) : RunPause() {
+        override val message: String get() {
+            val reasons = buildList {
+                if (byCount) add("more than ${limits.maxFiles}")
+                if (byShare) add("more than ${shareWords(limits.maxShare!!)} of the $total synced files")
+            }
+            return "This run would delete $files files (${reasons.joinToString(", and ")}). Nothing was done."
+        }
+        private fun shareWords(share: Double): String = when {
+            Math.abs(share - 1.0 / 3) < 1e-9 -> "a third"
+            Math.abs(share - 0.5) < 1e-9 -> "half"
+            Math.abs(share - 0.25) < 1e-9 -> "a quarter"
+            else -> "${Math.round(share * 100)}%"
+        }
+    }
+
+    /**
+     * One side of the pair is empty (or its folder is missing) although [files] files were synced, which looks
+     * like an unmounted card or a wiped folder, not a real change.
+     */
+    data class EmptySide(val side: Side, val missing: Boolean, val files: Int = 0) : RunPause() {
+        override val message: String get() {
+            val where = if (side == Side.LOCAL) "phone" else "server"
+            return "The $where folder is ${if (missing) "missing" else "empty"} but $files files were synced. Nothing was done."
+        }
+    }
+}
 
 /**
  * Carries out a [Plan] for one folder pair, in the plan's order (moves, folders,
@@ -80,9 +117,12 @@ data class MassDeletePause(val files: Int, val limit: Int)
  *   time, keeping their paths. [localTrash] must be outside the pair root.
  *   At the end of each run, [emptyTrash] removes run folders older than
  *   [trashKeepDays] days (30 by default, Nextcloud's own default).
- * - **The mass-delete limit**: if the plan would delete more than
- *   [massDeleteLimit] files (counted inside deleted folders too), nothing runs
- *   unless [allowMassDelete] is set. The caller asks the user and runs again.
+ * - **The mass-delete limits** ([limits]): if the plan would delete more than the limits allow (files counted
+ *   inside deleted folders too, deletes on both sides together), nothing runs unless `allowMassDelete` is set.
+ *   The caller asks the user and runs again.
+ * - **The empty-side guard**: if there are records and the phone's scan or the server's listing has no entries,
+ *   or a root is missing, nothing runs unless `allowEmptySide` is set. It is checked first, whatever the plan
+ *   holds, and it is not configurable.
  *
  * Changes on both sides ([Action.Merge], [Action.KeepBoth]):
  * - **Merge** (needs a [bases] store): the three-way text merge of the saved base, the phone's and the server's
@@ -103,7 +143,7 @@ class Executor(
     private val transfers: Transfers,
     private val localRoot: File,
     private val localTrash: File,
-    private val massDeleteLimit: Int = 50,
+    private val limits: DeleteLimits = DeleteLimits(),
     private val clock: () -> Long = System::currentTimeMillis,
     /** How many transfers run at once. The [store] must be safe to use from several threads. */
     private val parallelism: Int = 4,
@@ -122,7 +162,7 @@ class Executor(
      * Runs [plan]. What each side looked like is taken from the plan's own
      * classification, so every check is against what the plan saw.
      */
-    fun run(plan: Plan, allowMassDelete: Boolean = false): RunReport {
+    fun run(plan: Plan, allowMassDelete: Boolean = false, allowEmptySide: Boolean = false): RunReport {
         val local = HashMap<RelPath, LocalEntry>(); val remote = HashMap<RelPath, RemoteEntry>()
         for (ch in plan.classification.changes) {
             val (l, r) = when (ch) {
@@ -139,9 +179,8 @@ class Executor(
             l?.let { local[ch.path] = it }; r?.let { remote[ch.path] = it }
         }
 
-        val deleting = countDeletedFiles(plan)
-        if (deleting > massDeleteLimit && !allowMassDelete)
-            return RunReport(emptyList(), plan.conflicts, emptyList(), MassDeletePause(deleting, massDeleteLimit))
+        if (!allowEmptySide) emptySidePause(plan)?.let { return RunReport(emptyList(), plan.conflicts, emptyList(), it) }
+        if (!allowMassDelete) massDeletePause(plan)?.let { return RunReport(emptyList(), plan.conflicts, emptyList(), it) }
 
         val done = mutableListOf<Action>()
         val conflicts = plan.conflicts.toMutableList()
@@ -543,11 +582,30 @@ class Executor(
         dropBase(path)
     }
 
-    private fun countDeletedFiles(plan: Plan): Int {
+    /** The empty-side guard: the one place that decides it. Needs records, so a first sync never pauses. */
+    private fun emptySidePause(plan: Plan): RunPause.EmptySide? {
+        val files = store.allRecords().count { !it.isDir }
+        if (store.allRecords().isEmpty()) return null
+        val s = plan.scan
+        val localMissing = s.localRootMissing || !localRoot.isDirectory
+        return when {
+            localMissing -> RunPause.EmptySide(Side.LOCAL, missing = true, files = files)
+            s.localEntries == 0 -> RunPause.EmptySide(Side.LOCAL, missing = false, files = files)
+            s.remoteRootMissing -> RunPause.EmptySide(Side.REMOTE, missing = true, files = files)
+            s.remoteEntries == 0 -> RunPause.EmptySide(Side.REMOTE, missing = false, files = files)
+            else -> null
+        }
+    }
+
+    private fun massDeletePause(plan: Plan): RunPause.MassDelete? {
         val records = store.allRecords()
-        return (plan.localDeletes.map { it.path to it.isDir } + plan.remoteDeletes.map { it.path to it.isDir }).sumOf { (p, isDir) ->
+        val total = records.count { !it.isDir }
+        val files = (plan.localDeletes.map { it.path to it.isDir } + plan.remoteDeletes.map { it.path to it.isDir }).sumOf { (p, isDir) ->
             if (isDir) records.count { !it.isDir && it.path.isAtOrUnder(p) } else 1
         }
+        val byCount = limits.maxFiles != null && files > limits.maxFiles
+        val byShare = limits.maxShare != null && files >= limits.shareFromFiles && total > 0 && files.toDouble() / total > limits.maxShare
+        return if (byCount || byShare) RunPause.MassDelete(files, total, limits, byCount, byShare) else null
     }
 
     private fun file(rel: RelPath) = File(localRoot, rel)

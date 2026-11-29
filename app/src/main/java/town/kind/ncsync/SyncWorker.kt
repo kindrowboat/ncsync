@@ -24,6 +24,7 @@ import town.kind.ncsync.engine.Executor
 import town.kind.ncsync.engine.IgnoreRules
 import town.kind.ncsync.engine.LocalScanner
 import town.kind.ncsync.engine.RemoteLister
+import town.kind.ncsync.engine.RunPause
 import town.kind.ncsync.engine.ServerProbe
 import town.kind.ncsync.engine.SyncEngine
 import town.kind.ncsync.engine.Transfers
@@ -78,11 +79,11 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             val report = Executor(store, transfers, root, trash).run(plan, allowMassDelete)
             val lines = buildList {
                 add(DryRun.summary(plan))
-                report.paused?.let { add("Paused: this run would delete ${it.files} files (the limit is ${it.limit}). Nothing was done.") }
+                report.paused?.let { add("Paused: ${it.message}") }
                 report.conflicts.forEach { add("Conflict: ${it.path}: ${it.reason}") }
                 report.failed.forEach { (a, e) -> add("Failed: ${a.path}: $e") }
             }
-            log(report.done.size, report.conflicts.size, report.failed.size, report.paused?.files, lines.joinToString("\n"))
+            log(report.done.size, report.conflicts.size, report.failed.size, (report.paused as? RunPause.MassDelete)?.files, lines.joinToString("\n"))
             Result.success()
         } catch (e: java.io.IOException) {
             // Seen on the phone: a job runs while Android still blocks the app's network

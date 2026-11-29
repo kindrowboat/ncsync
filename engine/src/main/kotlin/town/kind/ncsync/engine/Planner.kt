@@ -44,7 +44,13 @@ sealed class Action {
 
 enum class Side { LOCAL, REMOTE }
 
-data class Plan(val actions: List<Action>, val classification: Classification) {
+/** What the scans saw, for the executor's empty-side guard. The default is a normal, non-empty pair. */
+data class ScanFacts(
+    val localEntries: Int = 1, val remoteEntries: Int = 1,
+    val localRootMissing: Boolean = false, val remoteRootMissing: Boolean = false,
+)
+
+data class Plan(val actions: List<Action>, val classification: Classification, val scan: ScanFacts = ScanFacts()) {
     val conflicts get() = actions.filterIsInstance<Action.Conflict>()
     val merges get() = actions.filterIsInstance<Action.Merge>()
     val keepBoths get() = actions.filterIsInstance<Action.KeepBoth>()

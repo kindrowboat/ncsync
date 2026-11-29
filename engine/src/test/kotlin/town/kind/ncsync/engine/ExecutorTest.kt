@@ -28,12 +28,12 @@ class ExecutorTest {
     }
     @AfterTest fun stop() { nc.close(); tmp.deleteRecursively() }
 
-    private fun executor(limit: Int = 50) = Executor(store, Transfers(nc.dav(), chunkingV2 = false, bulkUpload = true), root, trash, limit, clock = { 1_764_324_000_000 })
+    private fun executor(limits: DeleteLimits = DeleteLimits()) = Executor(store, Transfers(nc.dav(), chunkingV2 = false, bulkUpload = true), root, trash, limits, clock = { 1_764_324_000_000 })
     private fun local(rel: String, text: String) = File(root, rel).apply { parentFile.mkdirs(); writeText(text) }
     private fun text(rel: String) = File(root, rel).takeIf { it.isFile }?.readText()
     private fun plan() = engine.plan(localSnapshot(LocalScanner.scan(root.toPath())), nc.snapshot())
-    private fun sync(limit: Int = 50, allowMassDelete: Boolean = false, plan: Plan = plan()) =
-        executor(limit).run(plan, allowMassDelete)
+    private fun sync(limits: DeleteLimits = DeleteLimits(), allowMassDelete: Boolean = false, plan: Plan = plan()) =
+        executor(limits).run(plan, allowMassDelete)
 
     private fun firstSync() {
         local("a.md", "A"); local("notes/b.md", "B")
@@ -111,11 +111,11 @@ class ExecutorTest {
     @Test fun massDeletePausesUntilAllowed() {
         firstSync()
         File(root, "notes").deleteRecursively(); File(root, "a.md").delete()
-        val paused = sync(limit = 1)
-        assertEquals(MassDeletePause(2, 1), paused.paused)
+        val paused = sync(DeleteLimits(maxFiles = 1))
+        assertEquals(RunPause.MassDelete(2, 5, DeleteLimits(maxFiles = 1), byCount = true, byShare = false), paused.paused)
         assertTrue(paused.done.isEmpty())
         assertEquals("B", nc.text("notes/b.md"))
-        val report = sync(limit = 1, allowMassDelete = true)
+        val report = sync(DeleteLimits(maxFiles = 1), allowMassDelete = true)
         assertNull(report.paused)
         assertNull(nc.nodes["notes"]); assertNull(nc.nodes["a.md"])
     }
