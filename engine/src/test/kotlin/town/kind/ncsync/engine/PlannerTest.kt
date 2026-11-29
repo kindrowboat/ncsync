@@ -72,14 +72,32 @@ class PlannerTest {
             listOf(Fx.rf("both.md", 1, etag = "x"), Fx.rf("same.md", 2), Fx.rf("diff.md", 3)),
             listOf(Fx.recf("both.md", 1)),
         )
-        assertEquals(
-            listOf(
-                Action.Conflict("both.md", "changed on both sides"),
-                Action.Conflict("diff.md", "new on both sides, different content"),
-                Action.Adopt("same.md"),
-            ),
-            p.actions,
+        assertEquals(3, p.actions.size)
+        val merge = p.actions[0] as Action.Merge
+        assertEquals("both.md", merge.path); assertEquals("x", merge.remote.etag); assertEquals("e1", merge.record.etag)
+        val keep = p.actions[1] as Action.KeepBoth
+        assertEquals("diff.md", keep.path); assertEquals(Side.LOCAL, keep.rename)
+        assertEquals(Action.Adopt("same.md"), p.actions[2])
+        assertTrue(p.conflicts.isEmpty())
+        val dry = DryRun.format(p)
+        assertTrue("merge (1):" in dry && "keep both (1):" in dry, dry)
+    }
+
+    @Test fun fileAgainstFolderKeepsTheFilesSideAsTheCopy() {
+        val p = plan(
+            listOf(Fx.lf("a"), Fx.ld("b"), Fx.lf("b/x")),
+            listOf(Fx.rd("a", 1), Fx.rf("b", 2)),
+            emptyList(),
         )
+        val keeps = p.actions.filterIsInstance<Action.KeepBoth>().associateBy { it.path }
+        assertEquals(Side.LOCAL, keeps.getValue("a").rename)
+        assertEquals(Side.REMOTE, keeps.getValue("b").rename)
+    }
+
+    @Test fun aTypeChangeWithOneSideMissingIsOnlyReported() {
+        // Recorded as a file; now a folder on the phone and gone from the server.
+        val p = plan(listOf(Fx.ld("x")), emptyList(), listOf(Fx.recf("x", 1)))
+        assertEquals(listOf<Action>(Action.Conflict("x", "a file on one side, a folder on the other")), p.actions)
     }
 
     @Test fun dryRunPrintsEverySection() {

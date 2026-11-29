@@ -29,7 +29,10 @@ sealed class Change {
     data class MovedLocal(val from: RelPath, override val path: RelPath, override val isDir: Boolean) : Change()
 
     /** A file on one side is a folder on the other. */
-    data class TypeConflict(override val path: RelPath, val localIsDir: Boolean?, val remoteIsDir: Boolean?) : Change() { override val isDir = false }
+    data class TypeConflict(
+        override val path: RelPath, val localIsDir: Boolean?, val remoteIsDir: Boolean?,
+        val local: LocalEntry? = null, val remote: RemoteEntry? = null,
+    ) : Change() { override val isDir = false }
 }
 
 data class Classification(
@@ -76,7 +79,7 @@ class Classifier(
     }
 
     private fun classifyOne(path: RelPath, l: LocalEntry?, r: RemoteEntry?, rec: FileRecord?): Change {
-        if (l != null && r != null && l.isDir != r.isDir) return Change.TypeConflict(path, l.isDir, r.isDir)
+        if (l != null && r != null && l.isDir != r.isDir) return Change.TypeConflict(path, l.isDir, r.isDir, l, r)
         if (rec == null) return when {
             l != null && r != null -> Change.NewBoth(path, l, r, same = l.isDir || sameContent(l, r))
             l != null -> Change.NewLocal(path, l)
@@ -84,7 +87,7 @@ class Classifier(
             else -> error("unreachable")
         }
         if (l != null && l.isDir != rec.isDir || r != null && r.isDir != rec.isDir)
-            return Change.TypeConflict(path, l?.isDir, r?.isDir)
+            return Change.TypeConflict(path, l?.isDir, r?.isDir, l, r)
         return when {
             l != null && r != null -> {
                 if (rec.isDir) return Change.Unchanged(path, true)

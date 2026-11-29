@@ -127,6 +127,7 @@ class FakeNextcloud : AutoCloseable {
             }
             "MOVE" -> {
                 node ?: return MockResponse().setResponseCode(404)
+                if (preconditionFails(req, node)) return MockResponse().setResponseCode(412)
                 val to = java.net.URLDecoder.decode(req.getHeader("Destination")!!.substringAfter(filesBase), "UTF-8").trim('/')
                 if (nodes.containsKey(to) && req.getHeader("Overwrite") == "F") return MockResponse().setResponseCode(412)
                 if (nodes[to.parent() ?: ""]?.isDir != true) return MockResponse().setResponseCode(409)

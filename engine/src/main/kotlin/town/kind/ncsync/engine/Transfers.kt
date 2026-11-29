@@ -94,6 +94,37 @@ class Transfers(
         }
     }
 
+    /** The file [rel] in memory, with its ETag and file ID. */
+    class Bytes(val bytes: ByteArray, val etag: String, val fileId: Long)
+
+    /**
+     * Reads the file [rel] into memory, for a merge. Null if it is longer than
+     * [maxBytes] (nothing more is read once that's clear). A missing file is a
+     * [DavException] 404.
+     */
+    fun getBytes(rel: RelPath, maxBytes: Int): Bytes? {
+        dav.execute(request(dav.url(rel)).get().build()).use { r ->
+            when {
+                r.code == 404 -> throw DavException(404, "$rel is gone from the server")
+                r.code !in 200..299 -> throw httpError(r, "GET /$rel")
+            }
+            val etag = etagOf(r) ?: throw DavException(r.code, "GET /$rel: no ETag in the response")
+            if (r.body!!.contentLength() > maxBytes) return null
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            val s = r.body!!.byteStream()
+            while (true) {
+                val n = s.read(buf); if (n < 0) break
+                out.write(buf, 0, n)
+                if (out.size() > maxBytes) return null
+            }
+            return Bytes(out.toByteArray(), etag, fileIdOf(r))
+        }
+    }
+
+    /** Whether anything (file or folder) is at [rel] on the server. */
+    fun existsRemote(rel: RelPath): Boolean = dav.stat(rel) != null
+
     // ---- uploads ----
 
     /**
@@ -267,10 +298,14 @@ class Transfers(
         }
     }
 
-    /** Moves [from] to [to] on the server, never over something already there (412 is [PreconditionFailed]). */
-    fun moveRemote(from: RelPath, to: RelPath, isDir: Boolean) {
+    /**
+     * Moves [from] to [to] on the server, never over something already there (412 is [PreconditionFailed]).
+     * [ifMatch]: the ETag the file at [from] must still have.
+     */
+    fun moveRemote(from: RelPath, to: RelPath, isDir: Boolean, ifMatch: String? = null) {
         val req = request(dav.url(from, dir = isDir)).method("MOVE", null)
-            .header("Destination", dav.url(to, dir = isDir).toString()).header("Overwrite", "F").build()
+            .header("Destination", dav.url(to, dir = isDir).toString()).header("Overwrite", "F")
+            .apply { if (ifMatch != null) header("If-Match", quote(ifMatch)) }.build()
         dav.execute(req).use { r ->
             if (r.code == 412) throw PreconditionFailed(to)
             if (r.code == 404) throw DavException(404, "/$from is gone from the server")
