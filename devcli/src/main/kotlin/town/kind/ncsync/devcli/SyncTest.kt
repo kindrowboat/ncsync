@@ -28,9 +28,15 @@ import java.time.format.DateTimeFormatter
  * and a look in the trash bin. Deletes happen only inside the run folder, and
  * land in Nextcloud's trash. The local folder is removed at the end.
  */
-internal fun syncTest(http0: OkHttpClient, account: Account, info: ServerInfo, remote: String) {
+/** [many]: when above 0, a last section syncs that many files each way, one at a time and then 4 at a time. */
+internal fun syncTest(http0: OkHttpClient, account: Account, info: ServerInfo, remote: String, many: Int = 0) {
     val methods = mutableListOf<String>()
-    val http = http0.newBuilder().addInterceptor { c -> synchronized(methods) { methods += c.request().method }; c.proceed(c.request()) }.build()
+    val inFlight = java.util.concurrent.atomic.AtomicInteger(); val mostInFlight = java.util.concurrent.atomic.AtomicInteger()
+    val http = http0.newBuilder().addInterceptor { c ->
+        synchronized(methods) { methods += c.request().method }
+        mostInFlight.accumulateAndGet(inFlight.incrementAndGet(), ::maxOf)
+        try { c.proceed(c.request()) } finally { inFlight.decrementAndGet() }
+    }.build()
     val run = "run-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
     val pairPath = "$remote/sync-test/$run"
     Transfers(WebDav(http, account, info.userId, remote), false).run { mkdir("sync-test"); mkdir("sync-test/$run") }
@@ -100,6 +106,34 @@ internal fun syncTest(http0: OkHttpClient, account: Account, info: ServerInfo, r
         val c4 = sync("fourth sync", p)
         if (c4.any { it.path == "keep" } && dav.stat("keep/late.md") != null) pass("a file added after the plan: a conflict, and keep/ is still there")
         else failed("keep/: conflicts ${c4.map { it.path }}, late.md there: ${dav.stat("keep/late.md") != null}")
+
+        if (many > 0) {
+            println("\nMany transfers: $many files each way, plus 3 too big for bulk, one at a time and then 4 at a time")
+            val big = ByteArray(1536 * 1024) { (it % 251).toByte() }
+            for (n in listOf(1, 4)) {
+                val dir = "many-$n"
+                for (i in 1..many) t.upload("$dir/down/f$i.md", File(tmp, "f.md").apply { writeText("server $i") }, ifMatch = null)
+                for (i in 1..many) local("$dir/up/g$i.md", "phone $i")
+                for (i in 1..3) File(root, "$dir/big/b$i.bin").apply { parentFile.mkdirs(); writeBytes(big) }
+                val p = plan()
+                mostInFlight.set(0)
+                synchronized(methods) { methods.clear() }
+                val t0 = System.nanoTime()
+                val r = Executor(store, t, root, File(tmp, "trash"), parallelism = n).run(p)
+                val ms = (System.nanoTime() - t0) / 1_000_000
+                val m = synchronized(methods) { methods.groupingBy { it }.eachCount() }
+                note("$n at a time: ${r.done.size} done in $ms ms, at most ${mostInFlight.get()} request(s) at once; requests $m")
+                r.failed.forEach { (a, e) -> failed("$dir: ${a.path}: $e") }
+                val listed = dav.listAll().associateBy { it.path }
+                val allUp = (1..many).all { listed["$dir/up/g$it.md"] != null } && (1..3).all { listed["$dir/big/b$it.bin"]?.size == big.size.toLong() }
+                val allDown = (1..many).all { File(root, "$dir/down/f$it.md").readText() == "server $it" }
+                if (r.conflicts.isEmpty() && allUp && allDown) pass("$n at a time: every file arrived on both sides")
+                else failed("$n at a time: up $allUp, down $allDown, conflicts ${r.conflicts.map { it.path }}")
+                if (n > 1) { if (mostInFlight.get() in 2..n) pass("$n at a time really overlapped (${mostInFlight.get()} at once)") else failed("at most ${mostInFlight.get()} request(s) at once with $n allowed") }
+            }
+            if (plan().isEmpty) pass("planning again finds nothing to do") else failed("still to do after the many-transfers syncs")
+            note("one run each; timings on a home connection vary, so compare them loosely")
+        }
 
         println("\nTrash bin")
         val inTrash = dav.trashbinOriginalLocations()

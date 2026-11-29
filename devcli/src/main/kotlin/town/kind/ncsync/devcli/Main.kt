@@ -42,10 +42,12 @@ private const val USAGE = """ncsync-dev: checks of the sync engine against a rea
              WRITES to the server: makes FOLDER/write-test/run-<time>/ and tests uploads and
              downloads there. Deletes nothing. Use a test folder only.
 
-  ncsync-dev sync-test [--server URL] [--user LOGIN] --remote FOLDER
+  ncsync-dev sync-test [--server URL] [--user LOGIN] --remote FOLDER [--many N]
              WRITES to the server: syncs a temporary local folder with FOLDER/sync-test/run-<time>/
              a few times (bulk upload, downloads, folder deletes with their ETag). Deletes only
              inside that run folder; the deletes go to the trash bin. Use a test folder only.
+             --many N adds a last section: N small files each way plus 3 of 1.5 MiB, synced
+             one at a time and then 4 at a time, with the time and requests in flight for each.
 
   --server, --user  asked for at a prompt when left out. There is no default server; after a
                     run that signs in, they're kept in ~/.config/ncsync-dev/account and offered
@@ -83,7 +85,7 @@ fun main(args: Array<String>) {
             return
         }
         if (cmd == "write-test") { writeTest(http, account, info, need("remote").trim('/')); return }
-        if (cmd == "sync-test") { syncTest(http, account, info, need("remote").trim('/')); return }
+        if (cmd == "sync-test") { syncTest(http, account, info, need("remote").trim('/'), opts["many"]?.firstOrNull()?.let { it.toIntOrNull() ?: fail("--many needs a number") } ?: 0); return }
         val remoteRoot = need("remote").trim('/')
         val localRoot = Paths.get(need("local")).toAbsolutePath().normalize()
         val stateFile = opts["state"]?.firstOrNull()?.let { Paths.get(it) }
