@@ -39,6 +39,7 @@ data class MassDeletePause(val files: Int, val limit: Int)
  *   `If-Match` on a folder delete; see [Transfers.deleteRemoteFolder]).
  * - **Local deletes move to [localTrash]**, under a folder named for the run's
  *   time, keeping their paths. [localTrash] must be outside the pair root.
+ *   [emptyTrash] removes run folders after a number of days.
  * - **The mass-delete limit**: if the plan would delete more than
  *   [massDeleteLimit] files (counted inside deleted folders too), nothing runs
  *   unless [allowMassDelete] is set. The caller asks the user and runs again.
@@ -85,7 +86,7 @@ class Executor(
         val done = mutableListOf<Action>()
         val conflicts = plan.conflicts.toMutableList()
         val failed = mutableListOf<Pair<Action, String>>()
-        val trashRun = File(localTrash, DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HHmmss").withZone(ZoneOffset.UTC).format(Instant.ofEpochMilli(clock())))
+        val trashRun = File(localTrash, TRASH_NAME.format(Instant.ofEpochMilli(clock())))
 
         fun attempt(a: Action, body: () -> Unit) {
             try { body(); done += a }
@@ -107,6 +108,21 @@ class Executor(
             else -> attempt(a) { runOne(a, local, remote, trashRun) }
         }
         return RunReport(done, conflicts, failed)
+    }
+
+    /**
+     * Empties run folders in [localTrash] older than [keepDays] days, judged by
+     * the run time in each folder's name. Anything in the trash not named like
+     * a run folder is left alone. Returns the folders removed.
+     */
+    fun emptyTrash(keepDays: Int = 30): List<File> {
+        require(keepDays >= 0)
+        val cutoff = Instant.ofEpochMilli(clock()).minusSeconds(keepDays * 86_400L)
+        val old = localTrash.listFiles().orEmpty().filter { f ->
+            f.isDirectory && runCatching { Instant.from(TRASH_NAME.parse(f.name)) }.getOrNull()?.isBefore(cutoff) == true
+        }
+        old.forEach { it.deleteRecursively() }
+        return old
     }
 
     private fun runOne(a: Action, local: Map<RelPath, LocalEntry>, remote: Map<RelPath, RemoteEntry>, trashRun: File) {
@@ -245,4 +261,8 @@ class Executor(
     private fun file(rel: RelPath) = File(localRoot, rel)
 
     private class ChangedLocally(message: String) : Exception(message)
+
+    private companion object {
+        val TRASH_NAME: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HHmmss").withZone(ZoneOffset.UTC)
+    }
 }

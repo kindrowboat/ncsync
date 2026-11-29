@@ -189,6 +189,16 @@ class ExecutorTest {
         assertEquals("D", nc.text("sub/d.md"))
     }
 
+    @Test fun emptyTrashRemovesOnlyOldRunFolders() {
+        // The executor's clock is 2025-11-28T10:00:00Z.
+        val old = File(trash, "2025-10-01T090000").apply { mkdirs(); File(this, "x.md").writeText("x") }
+        val recent = File(trash, "2025-11-20T090000").apply { mkdirs() }
+        val other = File(trash, "not-a-run").apply { mkdirs() }
+        assertEquals(listOf(old), executor().emptyTrash(keepDays = 30))
+        assertFalse(old.exists()); assertTrue(recent.exists()); assertTrue(other.exists())
+        assertEquals(listOf(recent), executor().emptyTrash(keepDays = 0))
+    }
+
     @Test fun trashMustBeOutsideThePair() {
         val e = runCatching { Executor(store, Transfers(nc.dav(), chunkingV2 = false), root, File(root, ".trash")) }.exceptionOrNull()
         assertTrue(e is IllegalArgumentException)
