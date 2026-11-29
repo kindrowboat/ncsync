@@ -23,7 +23,8 @@ import java.time.format.DateTimeFormatter
  * The hand-run executor test. A folder pair between a temporary local folder
  * and a new `<remote>/sync-test/run-<time>/` on the server, synced a few times:
  * bulk upload, a server edit and delete coming down, a folder delete going up
- * (with its ETag precondition, both when it should pass and when it should fail),
+ * (the folder listed again just before, both when it should go and when it
+ * should be refused),
  * and a look in the trash bin. Deletes happen only inside the run folder, and
  * land in Nextcloud's trash. The local folder is removed at the end.
  */
@@ -80,16 +81,16 @@ internal fun syncTest(http0: OkHttpClient, account: Account, info: ServerInfo, r
         Thread.sleep(1100)   // server mtimes are to the second
         val newA = File(tmp, "a-server.md").apply { writeText("A, edited on the server") }
         t.upload("a.md", newA, ifMatch = listed["a.md"]!!.etag)
-        t.deleteRemote("notes/c.md", false, listed["notes/c.md"]!!.etag)
+        t.deleteRemote("notes/c.md", listed["notes/c.md"]!!.etag)
         sync("second sync")
         if (File(root, "a.md").readText() == "A, edited on the server") pass("the server edit was downloaded") else failed("a.md is \"${File(root, "a.md").readText()}\"")
         val trashed = File(tmp, "trash").walkTopDown().filter { it.isFile && it.name == "c.md" }.toList()
         if (!File(root, "notes/c.md").exists() && trashed.size == 1) pass("the server delete moved the phone copy to the app trash") else failed("notes/c.md: local ${File(root, "notes/c.md").exists()}, in trash ${trashed.size}")
 
-        println("\nFolder delete goes up, with the folder's ETag")
+        println("\nFolder delete goes up, after listing the folder again")
         File(root, "gone").deleteRecursively()
         val c3 = sync("third sync")
-        if (c3.isEmpty() && dav.stat("gone") == null) pass("If-Match with the folder's ETag: deleted")
+        if (c3.isEmpty() && dav.stat("gone") == null) pass("the folder matched its records: deleted")
         else failed("gone/ is still there; conflicts ${c3.map { it.path }}")
 
         println("\nFolder delete when the server folder changed after the plan")
@@ -97,13 +98,21 @@ internal fun syncTest(http0: OkHttpClient, account: Account, info: ServerInfo, r
         val p = plan()
         t.upload("keep/late.md", File(tmp, "late.md").apply { writeText("added after the plan") }, ifMatch = null)
         val c4 = sync("fourth sync", p)
-        if (c4.any { it.path == "keep" } && dav.stat("keep/late.md") != null) pass("stale folder ETag: 412, so a conflict, and keep/ is still there")
+        if (c4.any { it.path == "keep" } && dav.stat("keep/late.md") != null) pass("a file added after the plan: a conflict, and keep/ is still there")
         else failed("keep/: conflicts ${c4.map { it.path }}, late.md there: ${dav.stat("keep/late.md") != null}")
 
         println("\nTrash bin")
         val inTrash = dav.trashbinOriginalLocations()
         when {
             inTrash == null -> note("couldn't list the trash bin")
+            inTrash.none { run in it } -> {
+                note("nothing in the trash names $run; ${inTrash.size} item(s) in all, the last few:")
+                inTrash.takeLast(5).forEach { note("  in the trash: \"$it\"") }
+            }
+            else -> inTrash.filter { run in it }.forEach { note("in the trash from this run: \"$it\"") }
+        }
+        when {
+            inTrash == null -> {}
             "$pairPath/notes/c.md" in inTrash && "$pairPath/gone" in inTrash -> pass("both deletes are in Nextcloud's trash bin")
             else -> failed("the trash bin doesn't show $pairPath/notes/c.md and $pairPath/gone")
         }

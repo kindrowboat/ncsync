@@ -33,8 +33,10 @@ data class MassDeletePause(val files: Int, val limit: Int)
  *   downloads, local moves and local deletes by the file's mtime and size. A file
  *   changed in between is left alone and reported as a conflict.
  * - **Server deletes go to Nextcloud's trash** (a plain WebDAV `DELETE` does that
- *   when the server has the trash bin). A folder delete carries the folder's ETag,
- *   so it fails if anything inside changed since the listing.
+ *   when the server has the trash bin). A file delete carries `If-Match`. A
+ *   folder is listed again just before its delete, and is deleted only if
+ *   everything inside still matches its sync record (Nextcloud refuses
+ *   `If-Match` on a folder delete; see [Transfers.deleteRemoteFolder]).
  * - **Local deletes move to [localTrash]**, under a folder named for the run's
  *   time, keeping their paths. [localTrash] must be outside the pair root.
  * - **The mass-delete limit**: if the plan would delete more than
@@ -152,7 +154,8 @@ class Executor(
                 forget(a.path)
             }
             is Action.DeleteRemote -> {
-                transfers.deleteRemote(a.path, a.isDir, a.ifMatch)
+                if (a.isDir) transfers.deleteRemoteFolder(a.path, store.allRecords().filter { it.path.isAtOrUnder(a.path) })
+                else transfers.deleteRemote(a.path, a.ifMatch)
                 forget(a.path)
             }
             is Action.Adopt -> {
@@ -167,8 +170,9 @@ class Executor(
     private fun upload(a: Action.Upload) {
         val f = file(a.path)
         val (mtime, size) = statFile(a.path, f)
-        val res = transfers.upload(a.path, f, a.ifMatch)
-        putUploaded(a.path, res, mtime, size, store.record(a.path)?.fileId)
+        val knownId = store.record(a.path)?.fileId
+        val res = transfers.upload(a.path, f, a.ifMatch, knownId ?: -1)
+        putUploaded(a.path, res, mtime, size, knownId)
     }
 
     private fun uploadNew(

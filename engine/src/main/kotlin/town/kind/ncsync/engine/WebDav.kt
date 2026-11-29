@@ -160,15 +160,32 @@ class WebDav(
     }
 
     /**
-     * A `Depth: 1` walk from the root, [parallelism] folders at a time.
+     * [rel] and everything under it, or null if [rel] is gone. `Depth: infinity`
+     * when the server allows it, otherwise a `Depth: 1` walk from [rel].
+     */
+    fun listTree(rel: RelPath, parallelism: Int = 4): List<RemoteEntry>? {
+        if (!depthInfinityRefused) {
+            val (code, entries) = propfind(rel, "infinity", PROPS_FULL, allowRefusal = true)
+            when (code) {
+                207 -> return entries
+                404 -> return null
+                else -> depthInfinityRefused = true
+            }
+        }
+        val top = stat(rel) ?: return null
+        return listOf(top) + walk(parallelism, from = rel) { true }
+    }
+
+    /**
+     * A `Depth: 1` walk from [from] (the root by default), [parallelism] folders at a time.
      * [descend] decides which folders to go into: pass a check against the
      * recorded folder ETags to visit only what changed.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
-    fun walk(parallelism: Int = 4, descend: (RemoteEntry) -> Boolean): List<RemoteEntry> = runBlocking {
+    fun walk(parallelism: Int = 4, from: RelPath = "", descend: (RemoteEntry) -> Boolean): List<RemoteEntry> = runBlocking {
         val io = Dispatchers.IO.limitedParallelism(parallelism)
         val out = mutableListOf<RemoteEntry>()
-        var frontier = listOf("")
+        var frontier = listOf(from)
         while (frontier.isNotEmpty()) {
             val level = coroutineScope { frontier.map { p -> async(io) { list(p) } }.awaitAll() }.flatten()
             out += level

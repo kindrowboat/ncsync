@@ -230,6 +230,17 @@ class TransfersTest {
         assertTrue(requests.none { it.method == "MOVE" })
     }
 
+    @Test fun chunkedUploadRefusesAnotherFileWithTheSameEtag() {
+        // The fake server reports file ID 777 for every file; the record says 778.
+        val etag = put("big.bin", "v1".toByteArray())
+        assertFailsWith<PreconditionFailed> { transfers().upload("big.bin", local("big.bin", "0123456789"), ifMatch = etag, knownFileId = 778) }
+        assertEquals("v1", String(files["big.bin"]!!.first))
+        assertTrue(requests.none { it.method == "MOVE" })
+        // With the right ID it goes through.
+        transfers().upload("big.bin", local("big.bin", "0123456789"), ifMatch = etag, knownFileId = 777)
+        assertEquals("0123456789", String(files["big.bin"]!!.first))
+    }
+
     @Test fun smallFilesSkipChunking() {
         transfers(chunkSize = 100).upload("a.md", local("a.md", "tiny"), ifMatch = null)
         assertEquals(listOf("PUT"), requests.map { it.method })

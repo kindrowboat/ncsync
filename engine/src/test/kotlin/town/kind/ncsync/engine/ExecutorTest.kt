@@ -141,6 +141,54 @@ class ExecutorTest {
         assertEquals("added after the plan", nc.text("sub/late.md"))
     }
 
+    @Test fun serverFolderDeleteSendsNoIfMatch() {
+        firstSync()
+        File(root, "sub").deleteRecursively()
+        val report = sync()
+        assertTrue(report.conflicts.isEmpty() && report.failed.isEmpty(), report.toString())
+        assertNull(nc.nodes["sub"]); assertEquals(listOf("sub"), nc.trash)
+        val delete = nc.requests.single { it.method == "DELETE" }
+        assertNull(delete.getHeader("If-Match"))
+        // It listed the folder just before.
+        val i = nc.requests.indexOf(delete)
+        assertEquals("PROPFIND", nc.requests[i - 1].method)
+        assertTrue(store.allRecords().none { it.path.isAtOrUnder("sub") })
+    }
+
+    @Test fun serverFileEditedInsideAFolderAfterThePlanStopsItsDelete() {
+        firstSync()
+        File(root, "sub").deleteRecursively()
+        val p = plan()
+        nc.putFile("sub/d.md", "edited after the plan")
+        val report = sync(plan = p)
+        assertEquals(listOf("sub"), report.conflicts.map { it.path })
+        assertEquals("edited after the plan", nc.text("sub/d.md"))
+    }
+
+    @Test fun serverFileGoneFromAFolderAfterThePlanStopsItsDelete() {
+        firstSync()
+        nc.putFile("sub/e.md", "E"); assertTrue(sync().conflicts.isEmpty())
+        File(root, "sub").deleteRecursively()
+        val p = plan()
+        nc.nodes.remove("sub/e.md")
+        val report = sync(plan = p)
+        assertEquals(listOf("sub"), report.conflicts.map { it.path })
+        assertEquals("D", nc.text("sub/d.md"))
+    }
+
+    @Test fun serverFolderReplacedAfterThePlanIsNotDeleted() {
+        firstSync()
+        File(root, "sub").deleteRecursively()
+        val p = plan()
+        // Same paths and contents, but a new folder and file (new file IDs).
+        nc.nodes.keys.filter { it.isAtOrUnder("sub") }.forEach { nc.nodes.remove(it) }
+        val d = nc.putFile("sub/d.md", "D")
+        nc.nodes["sub/d.md"] = d.copy(etag = store.record("sub/d.md")!!.etag)
+        val report = sync(plan = p)
+        assertEquals(listOf("sub"), report.conflicts.map { it.path })
+        assertEquals("D", nc.text("sub/d.md"))
+    }
+
     @Test fun trashMustBeOutsideThePair() {
         val e = runCatching { Executor(store, Transfers(nc.dav(), chunkingV2 = false), root, File(root, ".trash")) }.exceptionOrNull()
         assertTrue(e is IllegalArgumentException)

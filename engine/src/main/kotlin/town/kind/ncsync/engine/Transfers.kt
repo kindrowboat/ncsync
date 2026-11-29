@@ -98,11 +98,13 @@ class Transfers(
 
     /**
      * Uploads [source] to [rel]. [ifMatch] is the server ETag the plan saw;
-     * null means the path must not exist on the server yet. The parent folder
-     * must already exist (see [mkdir]).
+     * null means the path must not exist on the server yet. [knownFileId], if
+     * not -1, is the file ID it must still have (checked for chunked uploads,
+     * whose final MOVE can't carry `If-Match`). The parent folder must already
+     * exist (see [mkdir]).
      */
-    fun upload(rel: RelPath, source: File, ifMatch: String?): TransferResult =
-        if (chunkingV2 && source.length() >= chunkedFrom) uploadChunked(rel, source, ifMatch)
+    fun upload(rel: RelPath, source: File, ifMatch: String?, knownFileId: Long = -1): TransferResult =
+        if (chunkingV2 && source.length() >= chunkedFrom) uploadChunked(rel, source, ifMatch, knownFileId)
         else uploadPut(rel, source, ifMatch)
 
     /**
@@ -208,16 +210,33 @@ class Transfers(
     }
 
     /**
-     * Deletes [rel] on the server, which puts it in Nextcloud's trash.
-     * [ifMatch]: the ETag it must still have (for a folder, the folder's ETag,
-     * which changes when anything inside it does). 412 is [PreconditionFailed];
-     * already gone is fine.
+     * Deletes the file [rel] on the server, which puts it in Nextcloud's trash.
+     * [ifMatch]: the ETag it must still have. 412 is [PreconditionFailed];
+     * already gone is fine. Folders go through [deleteRemoteFolder].
      */
-    fun deleteRemote(rel: RelPath, isDir: Boolean, ifMatch: String?) {
-        val req = request(dav.url(rel, dir = isDir)).delete().apply { if (ifMatch != null) header("If-Match", quote(ifMatch)) }.build()
+    fun deleteRemote(rel: RelPath, ifMatch: String?) {
+        val req = request(dav.url(rel)).delete().apply { if (ifMatch != null) header("If-Match", quote(ifMatch)) }.build()
         dav.execute(req).use { r ->
             if (r.code == 412) throw PreconditionFailed(rel)
             if (r.code !in 200..299 && r.code != 404) throw httpError(r, "DELETE /$rel")
+        }
+    }
+
+    /**
+     * Deletes the folder [rel] on the server (into the trash), but only if
+     * everything in it is still what [expected] says: the sync records at and
+     * under [rel], from the last sync. Nextcloud answers 412 to a folder
+     * `DELETE` with `If-Match`, even with the folder's fresh ETag (seen on
+     * May First, 2026-11-28), so the folder is listed again just before, and
+     * the `DELETE` carries no precondition. That leaves a short race window,
+     * as with the chunked upload's `MOVE`. Anything new, missing or changed is
+     * [PreconditionFailed]; a folder already gone is fine.
+     */
+    fun deleteRemoteFolder(rel: RelPath, expected: Collection<FileRecord>) {
+        val now = dav.listTree(rel) ?: return
+        if (!sameTree(now, expected)) throw PreconditionFailed(rel)
+        dav.execute(request(dav.url(rel, dir = true)).delete().build()).use { r ->
+            if (r.code !in 200..299 && r.code != 404) throw httpError(r, "DELETE /$rel/")
         }
     }
 
@@ -238,7 +257,7 @@ class Transfers(
         dav.execute(req).use { r -> return finished(r, rel, source.length(), "PUT") }
     }
 
-    internal fun uploadChunked(rel: RelPath, source: File, ifMatch: String?): TransferResult {
+    internal fun uploadChunked(rel: RelPath, source: File, ifMatch: String?, knownFileId: Long = -1): TransferResult {
         val total = source.length()
         val id = uploadId(rel, source)
         val destination = dav.url(rel).toString()
@@ -267,9 +286,13 @@ class Transfers(
         // Nextcloud tests If-Match and If-None-Match on this MOVE against the source
         // (the assembled .file), not the destination: with either header it answers 412
         // (seen on May First, 2026-11-28). So the MOVE carries no precondition, and the
-        // destination is checked just before it. That leaves a short race window.
+        // destination is checked just before it: the ETag the plan saw and, when we
+        // know it, the file ID. The ETag alone should catch any change; the ID comes
+        // from the same PROPFIND, so checking it costs nothing. That leaves a short
+        // race window.
         val now = if (checkDestinationFirst) dav.stat(rel) else null
-        if (checkDestinationFirst && if (ifMatch == null) now != null else now?.etag != ifMatch) throw PreconditionFailed(rel)
+        if (checkDestinationFirst && if (ifMatch == null) now != null else (now?.etag != ifMatch || (knownFileId >= 0 && now.fileId != knownFileId)))
+            throw PreconditionFailed(rel)
 
         val req = request(dav.uploadUrl(id, ".file")).method("MOVE", null)
             .header("Destination", destination).header("OC-Total-Length", total.toString())
@@ -358,6 +381,22 @@ class Transfers(
                 while (true) { val n = input.read(buf); if (n < 0) break; md.update(buf, 0, n) }
             }
             return md.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        /**
+         * True if the server tree [now] (a folder and everything under it) holds
+         * exactly the [expected] records: the same paths and kinds, and the same
+         * file IDs where the record knows one. Files must also have the recorded
+         * ETag. Folder ETags aren't compared: they change whenever anything
+         * inside does, and the files inside are compared themselves.
+         */
+        internal fun sameTree(now: List<RemoteEntry>, expected: Collection<FileRecord>): Boolean {
+            val want = expected.associateBy { it.path }
+            if (now.size != want.size) return false
+            return now.all { e ->
+                val rec = want[e.path] ?: return@all false
+                rec.isDir == e.isDir && (rec.fileId < 0 || rec.fileId == e.fileId) && (e.isDir || rec.etag == e.etag)
+            }
         }
 
         private fun quote(etag: String) = "\"$etag\""

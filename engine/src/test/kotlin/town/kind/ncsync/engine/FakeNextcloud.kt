@@ -14,7 +14,7 @@ import java.util.TreeMap
  * A fake Nextcloud with a file tree in memory, for one user (`user-7`) and one
  * pair root (`pair`). It does what the executor and bulk upload need: PROPFIND
  * at any depth, GET, PUT with preconditions, MKCOL, DELETE with `If-Match`
- * (deleted items go to [trash]), MOVE with `Overwrite: F`, and the bulk
+ * (deleted items go to [trash]; like Nextcloud, `If-Match` on a folder is refused), MOVE with `Overwrite: F`, and the bulk
  * endpoint, which, like Nextcloud's, ignores preconditions and overwrites.
  * Folder ETags change when anything below them does.
  */
@@ -117,6 +117,8 @@ class FakeNextcloud : AutoCloseable {
             }
             "DELETE" -> {
                 node ?: return MockResponse().setResponseCode(404)
+                // Like May First: If-Match on a folder DELETE is always refused.
+                if (node.isDir && req.getHeader("If-Match") != null) return MockResponse().setResponseCode(412)
                 if (preconditionFails(req, node)) return MockResponse().setResponseCode(412)
                 trash += rel
                 under(rel).forEach { nodes.remove(it) }
