@@ -11,17 +11,21 @@ import kotlin.test.assertTrue
 class IgnoreTest {
     private fun rules(vararg p: String) = IgnoreRules(p.map { IgnoreRule(it) })
 
-    @Test fun startingRulesIgnoreObsidianTrashOnThisDeviceOnly() {
-        val start = StartingRules.forNewPair()
-        assertTrue(start.all { it.home == RuleHome.DEVICE })
-        val r = IgnoreRules(start)
-        assertTrue(r.isIgnored(".trash", true))
-        assertTrue(r.isIgnored(".trash/old note.md", false))
-        assertTrue(r.isIgnored("vault/.trash/old note.md", false))
-        assertFalse(r.isIgnored(".trash", false))
-        assertFalse(r.isIgnored("notes/trash.md", false))
-        // Deleted like any other rule, nothing is left ignoring it.
-        assertFalse(IgnoreRules(start - StartingRules.OBSIDIAN_TRASH).isIgnored(".trash/a.md", false))
+    @Test fun suggestsEachTrashFolderButIgnoresNothingOnItsOwn() {
+        val local = listOf(
+            LocalEntry(".trash", true), LocalEntry(".trash/old.md", false),
+            LocalEntry(".trash/.trash", true),
+            LocalEntry("vault/.trash", true),
+            LocalEntry("notes/.trash", false), // a file, not a folder
+            LocalEntry("done/.trash", true),
+        )
+        val got = IgnoreSuggestions.find(local, rules("done/"))
+        assertEquals(listOf("/.trash/", "/vault/.trash/"), got.map { it.rule.pattern })
+        assertTrue(got.all { it.rule.home == RuleHome.DEVICE })
+        val picked = IgnoreRules(got.map { it.rule })
+        assertTrue(picked.isIgnored(".trash/old.md", false))
+        assertFalse(picked.isIgnored("other/.trash/x.md", false))
+        assertEquals(emptyList<IgnoreSuggestion>(), IgnoreSuggestions.find(listOf(LocalEntry("a.md", false))))
     }
 
     @Test fun noRulesIgnoresNothing() {

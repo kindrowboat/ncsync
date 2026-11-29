@@ -72,12 +72,12 @@ Why build it: FolderSync works but is slow, because it rescans everything. The o
 *Ko-op's decision, 2026-11-28.*
 
 - **Nothing is hardcoded.** The app ships with no built-in ignore list. Every ignore rule is one the user chose. Files named in the spikes (`.obsidian/workspace*.json`, plugin `data.json`, `config/logs/`, `*.foldersync.old`, `.trash/`) are only examples of what a user might pick, never defaults.
-- **Exception: `.trash/` is a starting rule, on this device** (*Ko-op's choice, 2026-11-28*). Obsidian's trash folder doesn't sync. A new folder pair starts with this one rule (`StartingRules.forNewPair()`), copied in at setup as an ordinary device rule, so the user can delete it and the app never brings it back. A note Obsidian moves to `.trash/` is then gone from the vault, so it syncs as a delete and goes to Nextcloud's trash. Claude chose to leave the pattern unanchored, so it also covers a vault inside a subfolder of the pair. Not yet handled: a pair whose `.trash/` was already synced before the rule existed.
 - **Stored locally by default.** A new rule lives in the app's own database and affects only this device.
 - **Optionally shared with other syncers**, chosen per rule:
   - `.ncsync_ignore` in the Nextcloud folder pair's root: a plain pattern file other ncsync installs read too.
   - The Nextcloud desktop client's ignore file, so the desktop client skips it as well. (Checked 2026-11-28 with desktop client 3.16.7: it reads a `.sync-exclude.lst` in any synced folder. Its patterns apply to that folder and the folders under it, in the same format as the global file. The file syncs to the server, so other clients get it too.)
 - **A picker sorted by how often files change.** The app counts changes per path (from push messages, the content trigger and scans) in the state DB. The picker lists files and folders by edit frequency, most frequent first, with how often each changed recently. Tap one, choose the pattern (this file, this folder, this extension), and choose where to save the rule: this device, `.ncsync_ignore`, or the desktop client's ignore file.
+- **Suggestions, never applied on their own** (*Ko-op's choice, 2026-11-28*). The picker also offers rules from what's in the pair (`IgnoreSuggestions.find`). For now there's one kind: a `.trash` folder, which Obsidian makes when its "Deleted files" setting is "Move to Obsidian trash". It's offered as that one folder, on this device. Until the user picks it, `.trash/` syncs like any other folder. Once picked, a note Obsidian moves there is gone from the vault, so it syncs as a delete and goes to Nextcloud's trash. Not yet handled: a `.trash/` that was already synced before the rule was picked.
 
 ### Stack
 

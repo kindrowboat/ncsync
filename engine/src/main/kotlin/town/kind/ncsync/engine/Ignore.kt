@@ -1,9 +1,9 @@
 package town.kind.ncsync.engine
 
 /**
- * Ignore rules. Nothing is ignored unless a rule says so, and every rule can
- * be deleted. A new folder pair starts with [StartingRules.forNewPair], which
- * setup copies into the pair's own rules; after that they are the user's.
+ * Ignore rules. The engine ships with none: every rule is one the user chose.
+ * [IgnoreSuggestions] can point out likely ones, but nothing is ignored until
+ * the user picks it.
  *
  * Pattern syntax (a subset of gitignore's, chosen so the same line means the
  * same thing in `.ncsync_ignore` and in the desktop client's file):
@@ -85,21 +85,24 @@ class IgnoreRules(val rules: List<IgnoreRule>) {
     }
 }
 
-/**
- * The rules a new folder pair starts with, all on this device only. They are
- * copied in at setup and are ordinary rules from then on: the user can delete
- * them, and the engine never adds them back.
- */
-object StartingRules {
-    /**
-     * Obsidian's `.trash/` folder (Ko-op's choice, 2026-11-28). A note Obsidian
-     * moves there is gone from the vault, so ncsync sees a delete and sends it
-     * to Nextcloud's trash; the `.trash/` copy stays on this phone. Unanchored,
-     * so it also covers a vault one or more folders inside the pair.
-     */
-    val OBSIDIAN_TRASH = IgnoreRule(".trash/", RuleHome.DEVICE)
+/** A rule the picker offers, with the reason it shows. Never applied on its own. */
+data class IgnoreSuggestion(val rule: IgnoreRule, val reason: String)
 
-    fun forNewPair(): List<IgnoreRule> = listOf(OBSIDIAN_TRASH)
+object IgnoreSuggestions {
+    /**
+     * Suggestions from what is in the pair. For now one kind (Ko-op's choice,
+     * 2026-11-28): a folder named `.trash`, which is where Obsidian puts deleted
+     * notes when its "Deleted files" setting is "Move to Obsidian trash". Each
+     * is offered as that one folder (an anchored pattern), on this device only.
+     * Folders already ignored, and a `.trash` inside another, are left out.
+     */
+    fun find(local: Iterable<LocalEntry>, current: IgnoreRules = IgnoreRules.NONE): List<IgnoreSuggestion> {
+        val trash = local.filter { it.isDir && it.path.name() == ".trash" }.map { it.path }.sorted()
+        return trash
+            .filter { p -> trash.none { other -> other != p && p.startsWith("$other/") } }
+            .filterNot { current.isIgnored(it, true) }
+            .map { IgnoreSuggestion(IgnoreRule("/$it/", RuleHome.DEVICE), "looks like Obsidian's trash folder") }
+    }
 }
 
 /** A pattern file: `.ncsync_ignore`, or the desktop client's exclude list. */
