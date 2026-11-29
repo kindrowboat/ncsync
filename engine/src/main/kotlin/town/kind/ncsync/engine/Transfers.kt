@@ -1,7 +1,9 @@
 package town.kind.ncsync.engine
 
+import okhttp3.Headers
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.asRequestBody
@@ -9,6 +11,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.BufferedSink
 import okio.source
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
@@ -36,6 +39,8 @@ class PreconditionFailed(val path: RelPath) : DavException(412, "$path changed o
  *   only when nothing is there (`If-None-Match: *`). A 412 is a conflict.
  * - Files of [chunkedFrom] bytes or more use chunked upload v2 when the server
  *   offers it ([chunkingV2], from [ServerProbe]), and resume after interruption.
+ * - New files under [bulkFileMax] bytes can go many to a request through the
+ *   bulk endpoint ([bulkUpload], from [ServerProbe]); see [uploadNew].
  */
 class Transfers(
     private val dav: WebDav,
@@ -44,6 +49,10 @@ class Transfers(
     private val chunkedFrom: Long = chunkSize,
     /** Off only in tests: without it a chunked upload can overwrite a newer server copy. */
     private val checkDestinationFirst: Boolean = true,
+    private val bulkUpload: Boolean = false,
+    private val bulkFileMax: Long = 1L * 1024 * 1024,
+    private val bulkBatchFiles: Int = 100,
+    private val bulkBatchBytes: Long = 10L * 1024 * 1024,
 ) {
     // ---- downloads ----
 
@@ -96,11 +105,130 @@ class Transfers(
         if (chunkingV2 && source.length() >= chunkedFrom) uploadChunked(rel, source, ifMatch)
         else uploadPut(rel, source, ifMatch)
 
-    /** Makes folder [rel] on the server. An existing folder is fine. */
-    fun mkdir(rel: RelPath) {
+    /**
+     * Uploads files that must not exist on the server yet, as [upload] with
+     * `ifMatch = null` would, but small ones go many to a request through the
+     * bulk endpoint when the server has it. Returns one result per path:
+     * a [TransferResult], or the exception ([PreconditionFailed] if something is
+     * there now).
+     *
+     * The bulk endpoint takes no `If-None-Match` and overwrites what's there, so
+     * each batch first lists the folders it writes into and sends only paths that
+     * are still free. That leaves a short race window, as with the chunked `MOVE`.
+     * Anything the bulk reply doesn't confirm is sent again by plain `PUT`, whose
+     * own precondition and status codes then decide.
+     */
+    fun uploadNew(files: List<Pair<RelPath, File>>): Map<RelPath, Result<TransferResult>> {
+        val out = linkedMapOf<RelPath, Result<TransferResult>>()
+        val (small, rest) = files.partition { (_, f) -> bulkUpload && f.length() < bulkFileMax }
+        for (batch in batches(small)) {
+            val free = try { stillFree(batch) } catch (e: DavException) {
+                if (e.status == 401) throw e
+                batch.forEach { out[it.first] = Result.failure(e) }; continue
+            }
+            batch.filter { it.first !in free }.forEach { out[it.first] = Result.failure(PreconditionFailed(it.first)) }
+            val sent = batch.filter { it.first in free }
+            val written = if (sent.isEmpty()) emptyMap() else runCatching { postBulk(sent) }.getOrElse { e ->
+                if (e is DavException && e.status == 401) throw e
+                emptyMap()
+            }
+            for ((rel, f) in sent) out[rel] = written[rel]?.let { Result.success(it) } ?: runCatching { uploadPut(rel, f, null) }
+                .onFailure { if (it is DavException && it.status == 401) throw it }
+        }
+        for ((rel, f) in rest) out[rel] = runCatching { upload(rel, f, null) }
+            .onFailure { if (it is DavException && it.status == 401) throw it }
+        return files.associate { it.first to out.getValue(it.first) }
+    }
+
+    private fun batches(files: List<Pair<RelPath, File>>): List<List<Pair<RelPath, File>>> {
+        val out = mutableListOf<MutableList<Pair<RelPath, File>>>()
+        var bytes = 0L
+        for (item in files) {
+            val len = item.second.length()
+            if (out.isEmpty() || out.last().size >= bulkBatchFiles || bytes + len > bulkBatchBytes) { out += mutableListOf<Pair<RelPath, File>>(); bytes = 0 }
+            out.last() += item; bytes += len
+        }
+        return out
+    }
+
+    /** The paths in [batch] that nothing on the server holds yet: one `Depth: 1` listing per folder. */
+    private fun stillFree(batch: List<Pair<RelPath, File>>): Set<RelPath> {
+        val taken = batch.map { it.first.parent() ?: "" }.distinct()
+            .flatMap { dir -> dav.list(dir).map { it.path } }.toHashSet()
+        return batch.map { it.first }.filter { it !in taken }.toSet()
+    }
+
+    /**
+     * One `POST /remote.php/dav/bulk`: a `multipart/related` body, one part per
+     * file with `X-File-Path` (in the user's files), `X-File-MD5` (the server
+     * checks it), `X-OC-Mtime` and `Content-Length`. The reply is JSON keyed by
+     * `X-File-Path`. Returns the files the server says it wrote.
+     */
+    internal fun postBulk(files: List<Pair<RelPath, File>>): Map<RelPath, TransferResult> {
+        val byUserPath = files.associate { dav.userPath(it.first) to it.first }
+        val body = MultipartBody.Builder().setType("multipart/related".toMediaType()).apply {
+            for ((rel, f) in files) {
+                val h = Headers.Builder()
+                    .addUnsafeNonAscii("X-File-Path", dav.userPath(rel))
+                    .add("X-File-MD5", md5(f))
+                    .add("X-OC-Mtime", (f.lastModified() / 1000).toString())
+                    .build()
+                addPart(h, f.asRequestBody(OCTET))
+            }
+        }.build()
+        val req = request(dav.bulkUrl()).post(body).build()
+        dav.execute(req).use { r ->
+            if (r.code == 401) throw httpError(r, "POST bulk")
+            val text = r.body?.string().orEmpty()
+            val json = runCatching { JSONObject(text) }.getOrNull() ?: return emptyMap()
+            val out = mutableMapOf<RelPath, TransferResult>()
+            for (key in json.keys()) {
+                val rel = byUserPath[key] ?: continue
+                val o = json.optJSONObject(key) ?: continue
+                if (o.optBoolean("error", true)) continue
+                val etag = o.optString("etag").trim().removePrefix("W/").trim('"')
+                if (etag.isEmpty()) continue
+                val id = o.optString("fileid").takeWhile { it.isDigit() }.toLongOrNull() ?: -1L
+                out[rel] = TransferResult(etag, id, files.first { it.first == rel }.second.length())
+            }
+            return out
+        }
+    }
+
+    /**
+     * Makes folder [rel] on the server. An existing folder is fine. Returns the
+     * folder's file ID if the server said (`OC-FileId`), else -1.
+     */
+    fun mkdir(rel: RelPath): Long {
         val req = request(dav.url(rel, dir = true)).method("MKCOL", null).build()
         dav.execute(req).use { r ->
             if (r.code != 201 && r.code != 405) throw httpError(r, "MKCOL /$rel")
+            return fileIdOf(r)
+        }
+    }
+
+    /**
+     * Deletes [rel] on the server, which puts it in Nextcloud's trash.
+     * [ifMatch]: the ETag it must still have (for a folder, the folder's ETag,
+     * which changes when anything inside it does). 412 is [PreconditionFailed];
+     * already gone is fine.
+     */
+    fun deleteRemote(rel: RelPath, isDir: Boolean, ifMatch: String?) {
+        val req = request(dav.url(rel, dir = isDir)).delete().apply { if (ifMatch != null) header("If-Match", quote(ifMatch)) }.build()
+        dav.execute(req).use { r ->
+            if (r.code == 412) throw PreconditionFailed(rel)
+            if (r.code !in 200..299 && r.code != 404) throw httpError(r, "DELETE /$rel")
+        }
+    }
+
+    /** Moves [from] to [to] on the server, never over something already there (412 is [PreconditionFailed]). */
+    fun moveRemote(from: RelPath, to: RelPath, isDir: Boolean) {
+        val req = request(dav.url(from, dir = isDir)).method("MOVE", null)
+            .header("Destination", dav.url(to, dir = isDir).toString()).header("Overwrite", "F").build()
+        dav.execute(req).use { r ->
+            if (r.code == 412) throw PreconditionFailed(to)
+            if (r.code == 404) throw DavException(404, "/$from is gone from the server")
+            if (r.code !in 200..299) throw httpError(r, "MOVE /$from")
         }
     }
 
@@ -221,6 +349,15 @@ class Transfers(
             val md = MessageDigest.getInstance("SHA-256")
             md.update("$rel\n${source.length()}\n${source.lastModified()}".toByteArray())
             return "ncsync-" + md.digest().take(12).joinToString("") { "%02x".format(it) }
+        }
+
+        private fun md5(f: File): String {
+            val md = MessageDigest.getInstance("MD5")
+            f.inputStream().use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) { val n = input.read(buf); if (n < 0) break; md.update(buf, 0, n) }
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
         }
 
         private fun quote(etag: String) = "\"$etag\""

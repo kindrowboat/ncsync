@@ -32,7 +32,7 @@ object LocalScanner {
 
 /**
  * Ties the parts together for one folder pair: classify, count changes for
- * the ignore picker, plan. Running the plan is milestone 2.
+ * the ignore picker, plan. [Executor] runs the plan.
  */
 class SyncEngine(
     private val store: StateStore,

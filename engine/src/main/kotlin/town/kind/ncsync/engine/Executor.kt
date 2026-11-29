@@ -1,0 +1,244 @@
+package town.kind.ncsync.engine
+
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+
+/** What a run did. Nothing in [conflicts] or [failed] was changed on either side. */
+data class RunReport(
+    val done: List<Action>,
+    /** The plan's own conflicts, plus actions that found the other side changed since the plan. */
+    val conflicts: List<Action.Conflict>,
+    /** Actions that hit an error; the next sync tries them again. */
+    val failed: List<Pair<Action, String>>,
+    /** Set when the mass-delete limit stopped the run before it started. */
+    val paused: MassDeletePause? = null,
+)
+
+/** The run would delete [files] files, more than [limit]; nothing was done. */
+data class MassDeletePause(val files: Int, val limit: Int)
+
+/**
+ * Carries out a [Plan] for one folder pair, in the plan's order (moves, folders,
+ * transfers, deletes), and writes the [StateStore] record after each action, so
+ * a run cut short leaves records that match what was really done.
+ *
+ * Safety:
+ * - **Each action checks its side is still as the plan saw it**, just before it
+ *   acts: uploads and server deletes by `If-Match` (412 becomes a conflict);
+ *   downloads, local moves and local deletes by the file's mtime and size. A file
+ *   changed in between is left alone and reported as a conflict.
+ * - **Server deletes go to Nextcloud's trash** (a plain WebDAV `DELETE` does that
+ *   when the server has the trash bin). A folder delete carries the folder's ETag,
+ *   so it fails if anything inside changed since the listing.
+ * - **Local deletes move to [localTrash]**, under a folder named for the run's
+ *   time, keeping their paths. [localTrash] must be outside the pair root.
+ * - **The mass-delete limit**: if the plan would delete more than
+ *   [massDeleteLimit] files (counted inside deleted folders too), nothing runs
+ *   unless [allowMassDelete] is set. The caller asks the user and runs again.
+ *
+ * Conflicts are only reported for now (milestone 5 resolves them).
+ */
+class Executor(
+    private val store: StateStore,
+    private val transfers: Transfers,
+    private val localRoot: File,
+    private val localTrash: File,
+    private val massDeleteLimit: Int = 50,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
+    init {
+        require(!localTrash.canonicalFile.toPath().startsWith(localRoot.canonicalFile.toPath())) { "the trash folder must be outside the pair root" }
+    }
+
+    /**
+     * Runs [plan]. What each side looked like is taken from the plan's own
+     * classification, so every check is against what the plan saw.
+     */
+    fun run(plan: Plan, allowMassDelete: Boolean = false): RunReport {
+        val local = HashMap<RelPath, LocalEntry>(); val remote = HashMap<RelPath, RemoteEntry>()
+        for (ch in plan.classification.changes) {
+            val (l, r) = when (ch) {
+                is Change.LocalChanged -> ch.local to ch.remote
+                is Change.RemoteChanged -> ch.local to ch.remote
+                is Change.BothChanged -> ch.local to ch.remote
+                is Change.NewBoth -> ch.local to ch.remote
+                is Change.NewLocal -> ch.local to null
+                is Change.NewRemote -> null to ch.remote
+                is Change.DeletedLocal -> null to ch.remote
+                is Change.DeletedRemote -> ch.local to null
+                else -> null to null
+            }
+            l?.let { local[ch.path] = it }; r?.let { remote[ch.path] = it }
+        }
+
+        val deleting = countDeletedFiles(plan)
+        if (deleting > massDeleteLimit && !allowMassDelete)
+            return RunReport(emptyList(), plan.conflicts, emptyList(), MassDeletePause(deleting, massDeleteLimit))
+
+        val done = mutableListOf<Action>()
+        val conflicts = plan.conflicts.toMutableList()
+        val failed = mutableListOf<Pair<Action, String>>()
+        val trashRun = File(localTrash, DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HHmmss").withZone(ZoneOffset.UTC).format(Instant.ofEpochMilli(clock())))
+
+        fun attempt(a: Action, body: () -> Unit) {
+            try { body(); done += a }
+            catch (e: PreconditionFailed) { conflicts += Action.Conflict(a.path, "changed on the server since the plan was made") }
+            catch (e: ChangedLocally) { conflicts += Action.Conflict(a.path, e.message!!) }
+            catch (e: DavException) { if (e.status == 401) throw e; failed += a to (e.message ?: "HTTP ${e.status}") }
+            catch (e: java.io.IOException) { failed += a to (e.message ?: e.toString()) }
+        }
+
+        // New small files go up together; everything else one by one, in order.
+        val newUploads = plan.actions.filterIsInstance<Action.Upload>().filter { it.ifMatch == null }
+        var newUploadsDone = false
+
+        for (a in plan.actions) when (a) {
+            is Action.Upload -> if (a.ifMatch == null) {
+                if (!newUploadsDone) { newUploadsDone = true; uploadNew(newUploads, done, conflicts, failed) }
+            } else attempt(a) { upload(a) }
+            is Action.Conflict -> {}
+            else -> attempt(a) { runOne(a, local, remote, trashRun) }
+        }
+        return RunReport(done, conflicts, failed)
+    }
+
+    private fun runOne(a: Action, local: Map<RelPath, LocalEntry>, remote: Map<RelPath, RemoteEntry>, trashRun: File) {
+        when (a) {
+            is Action.MoveLocal -> {
+                val from = file(a.from); val to = file(a.path)
+                if (!from.exists()) throw ChangedLocally("${a.from} is gone from the phone")
+                if (to.exists()) throw ChangedLocally("${a.path} already exists on the phone")
+                to.parentFile.mkdirs()
+                Files.move(from.toPath(), to.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                rekey(a.from, a.path)
+            }
+            is Action.MoveRemote -> {
+                val isDir = store.record(a.from)?.isDir ?: file(a.path).isDirectory
+                transfers.moveRemote(a.from, a.path, isDir)
+                rekey(a.from, a.path)
+            }
+            is Action.MkdirLocal -> {
+                val dir = file(a.path)
+                if (dir.exists() && !dir.isDirectory) throw ChangedLocally("${a.path} is a file on the phone now")
+                dir.mkdirs()
+                val r = remote[a.path]
+                store.put(FileRecord(a.path, true, r?.fileId ?: -1, r?.etag ?: "", 0, 0))
+            }
+            is Action.MkdirRemote -> {
+                val id = transfers.mkdir(a.path)
+                store.put(FileRecord(a.path, true, id, "", 0, 0))
+            }
+            is Action.Download -> {
+                val target = file(a.path)
+                expectLocal(a.path, local[a.path]?.let { it.mtime to it.size })
+                val r = remote[a.path]
+                val res = transfers.download(a.path, target, r?.etag)
+                store.put(FileRecord(a.path, false, if (res.fileId >= 0) res.fileId else r?.fileId ?: -1, res.etag,
+                    target.lastModified(), target.length(), remoteMtime = target.lastModified()))
+            }
+            is Action.DeleteLocal -> {
+                val f = file(a.path)
+                if (f.exists()) {
+                    checkUnchangedSince(a.path, f)
+                    val dest = File(trashRun, a.path)
+                    dest.parentFile.mkdirs()
+                    Files.move(f.toPath(), dest.toPath())
+                }
+                forget(a.path)
+            }
+            is Action.DeleteRemote -> {
+                transfers.deleteRemote(a.path, a.isDir, a.ifMatch)
+                forget(a.path)
+            }
+            is Action.Adopt -> {
+                val l = local[a.path]; val r = remote[a.path]
+                if (l != null && r != null) store.put(Records.of(l, r))
+            }
+            is Action.Forget -> store.remove(a.path)
+            is Action.Upload, is Action.Conflict -> error("handled in run()")
+        }
+    }
+
+    private fun upload(a: Action.Upload) {
+        val f = file(a.path)
+        val (mtime, size) = statFile(a.path, f)
+        val res = transfers.upload(a.path, f, a.ifMatch)
+        putUploaded(a.path, res, mtime, size, store.record(a.path)?.fileId)
+    }
+
+    private fun uploadNew(
+        actions: List<Action.Upload>,
+        done: MutableList<Action>, conflicts: MutableList<Action.Conflict>, failed: MutableList<Pair<Action, String>>,
+    ) {
+        val stats = mutableMapOf<RelPath, Pair<Long, Long>>()
+        val ready = actions.filter { a ->
+            try { stats[a.path] = statFile(a.path, file(a.path)); true }
+            catch (e: ChangedLocally) { conflicts += Action.Conflict(a.path, e.message!!); false }
+        }
+        val results = transfers.uploadNew(ready.map { it.path to file(it.path) })
+        for (a in ready) results.getValue(a.path).fold(
+            onSuccess = { res -> val (m, s) = stats.getValue(a.path); putUploaded(a.path, res, m, s, null); done += a },
+            onFailure = { e ->
+                when (e) {
+                    is PreconditionFailed -> conflicts += Action.Conflict(a.path, "something new is at this path on the server")
+                    else -> failed += a to (e.message ?: e.toString())
+                }
+            },
+        )
+    }
+
+    private fun putUploaded(path: RelPath, res: TransferResult, mtime: Long, size: Long, knownId: Long?) {
+        // The server keeps the phone's mtime to the second (X-OC-Mtime).
+        store.put(FileRecord(path, false, if (res.fileId >= 0) res.fileId else knownId ?: -1, res.etag, mtime, size, remoteMtime = mtime / 1000 * 1000))
+    }
+
+    /** The file's mtime and size now, read before it's sent. */
+    private fun statFile(path: RelPath, f: File): Pair<Long, Long> {
+        if (!f.isFile) throw ChangedLocally("$path is gone from the phone")
+        return f.lastModified() to f.length()
+    }
+
+    /** The phone copy must still be what the plan saw: [expected] (mtime, size), or no file at all. */
+    private fun expectLocal(path: RelPath, expected: Pair<Long, Long>?) {
+        val f = file(path)
+        val now = if (Files.exists(f.toPath(), LinkOption.NOFOLLOW_LINKS)) f.lastModified() to f.length() else null
+        if (now != expected) throw ChangedLocally(if (expected == null) "$path appeared on the phone since the plan was made" else "$path changed on the phone since the plan was made")
+    }
+
+    /** Refuses to trash anything at or under [path] that changed, or was added, since the last sync. */
+    private fun checkUnchangedSince(path: RelPath, f: File) {
+        val entries = if (f.isDirectory) LocalScanner.scan(f.toPath()).map { it.copy(path = "$path/${it.path}") } else
+            listOf(LocalEntry(path, false, f.lastModified(), f.length()))
+        for (e in entries) {
+            if (e.isDir) continue
+            val rec = store.record(e.path)
+            if (rec == null || rec.localMtime != e.mtime || rec.localSize != e.size)
+                throw ChangedLocally("${e.path} changed on the phone since the last sync")
+        }
+    }
+
+    /** Moves the records at and under [from] to [to]. Content changes at [to] are their own actions. */
+    private fun rekey(from: RelPath, to: RelPath) {
+        val moved = store.allRecords().filter { it.path.isAtOrUnder(from) }
+        moved.forEach { store.remove(it.path) }
+        moved.forEach { store.put(it.copy(path = to + it.path.removePrefix(from))) }
+    }
+
+    private fun forget(path: RelPath) = store.allRecords().filter { it.path.isAtOrUnder(path) }.forEach { store.remove(it.path) }
+
+    private fun countDeletedFiles(plan: Plan): Int {
+        val records = store.allRecords()
+        return (plan.localDeletes.map { it.path to it.isDir } + plan.remoteDeletes.map { it.path to it.isDir }).sumOf { (p, isDir) ->
+            if (isDir) records.count { !it.isDir && it.path.isAtOrUnder(p) } else 1
+        }
+    }
+
+    private fun file(rel: RelPath) = File(localRoot, rel)
+
+    private class ChangedLocally(message: String) : Exception(message)
+}

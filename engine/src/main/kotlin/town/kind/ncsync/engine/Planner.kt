@@ -11,7 +11,7 @@ sealed class Action {
     /** [ifMatch]: the ETag the server copy must still have (null: the file must not exist yet). */
     data class Upload(override val path: RelPath, val size: Long, val ifMatch: String?) : Action()
     data class Download(override val path: RelPath, val size: Long) : Action()
-    /** Deletes go to the app's trash folder (local) or Nextcloud's trash (remote). */
+    /** Deletes go to the app's trash folder (local) or Nextcloud's trash (remote). [ifMatch]: the ETag the server copy must still have. */
     data class DeleteLocal(override val path: RelPath, val isDir: Boolean) : Action()
     data class DeleteRemote(override val path: RelPath, val isDir: Boolean, val ifMatch: String?) : Action()
     /** Both sides already agree: just write the record. */
@@ -54,7 +54,8 @@ object Planner {
             is Change.DeletedLocal ->
                 // The server copy changed since: bring it back rather than lose the change.
                 if (ch.remoteChanged) transfers += Action.Download(ch.path, ch.remote.size)
-                else deletes += Action.DeleteRemote(ch.path, ch.isDir, if (ch.isDir) null else ch.record.etag)
+                // A folder's ETag changes when anything inside it does, so it guards a folder delete too.
+                else deletes += Action.DeleteRemote(ch.path, ch.isDir, ch.remote.etag)
             is Change.DeletedRemote ->
                 if (ch.localChanged) transfers += Action.Upload(ch.path, ch.local.size, null)
                 else deletes += Action.DeleteLocal(ch.path, ch.isDir)

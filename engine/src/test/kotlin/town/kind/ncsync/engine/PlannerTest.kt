@@ -35,7 +35,7 @@ class PlannerTest {
             listOf(Fx.rf("new.md", 1), Fx.rd("gone", 10), Fx.rf("gone/x", 11), Fx.rf("gone/y", 12)),
             listOf(Fx.recf("old.md", 1), Fx.recd("gone", 10), Fx.recf("gone/x", 11), Fx.recf("gone/y", 12)),
         )
-        assertEquals(listOf(Action.DeleteRemote("gone", true, null), Action.Adopt("new.md")), p.actions)
+        assertEquals(listOf(Action.DeleteRemote("gone", true, "d10"), Action.Adopt("new.md")), p.actions)
     }
 
     @Test fun movesComeBeforeTransfers() {

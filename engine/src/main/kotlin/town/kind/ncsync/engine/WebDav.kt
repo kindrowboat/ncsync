@@ -223,6 +223,15 @@ class WebDav(
         }
     }
 
+    /** [rel] as a path in the user's files, as the bulk endpoint wants it: `/Documents/vault/notes/a.md`. */
+    internal fun userPath(rel: RelPath): String =
+        "/" + (rootSegments + rel.split('/').filter { it.isNotEmpty() }).joinToString("/")
+
+    /** The bulk upload endpoint, `/remote.php/dav/bulk`. */
+    internal fun bulkUrl(): HttpUrl = account.server.newBuilder().encodedPath("/").apply {
+        (account.server.pathSegments.filter { it.isNotEmpty() } + listOf("remote.php", "dav", "bulk")).forEach { addPathSegment(it) }
+    }.build()
+
     /** Where chunked upload v2 keeps the pieces of one upload: `/remote.php/dav/uploads/<user>/<id>/<name>`. */
     internal fun uploadUrl(uploadId: String, name: String? = null): HttpUrl = account.server.newBuilder().encodedPath("/").apply {
         (account.server.pathSegments.filter { it.isNotEmpty() } + listOf("remote.php", "dav", "uploads", userId, uploadId)).forEach { addPathSegment(it) }

@@ -1,0 +1,148 @@
+package town.kind.ncsync.engine
+
+import java.io.File
+import java.nio.file.Files
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/** The plan carried out against a fake server and a real temp folder, then planned again. */
+class ExecutorTest {
+    private lateinit var nc: FakeNextcloud
+    private lateinit var tmp: File
+    private lateinit var root: File
+    private lateinit var trash: File
+    private val store = InMemoryStateStore()
+    private val engine = SyncEngine(store, IgnoreRules.NONE)
+
+    @BeforeTest fun start() {
+        nc = FakeNextcloud()
+        tmp = Files.createTempDirectory("ncsync-exec").toFile()
+        root = File(tmp, "pair").apply { mkdirs() }
+        trash = File(tmp, "trash")
+    }
+    @AfterTest fun stop() { nc.close(); tmp.deleteRecursively() }
+
+    private fun executor(limit: Int = 50) = Executor(store, Transfers(nc.dav(), chunkingV2 = false, bulkUpload = true), root, trash, limit, clock = { 1_764_324_000_000 })
+    private fun local(rel: String, text: String) = File(root, rel).apply { parentFile.mkdirs(); writeText(text) }
+    private fun text(rel: String) = File(root, rel).takeIf { it.isFile }?.readText()
+    private fun plan() = engine.plan(localSnapshot(LocalScanner.scan(root.toPath())), nc.snapshot())
+    private fun sync(limit: Int = 50, allowMassDelete: Boolean = false, plan: Plan = plan()) =
+        executor(limit).run(plan, allowMassDelete)
+
+    private fun firstSync() {
+        local("a.md", "A"); local("notes/b.md", "B")
+        nc.putFile("c.md", "C"); nc.putFile("sub/d.md", "D")
+        val same = local("same.md", "S"); nc.putFile("same.md", "S", mtime = same.lastModified())
+        val report = sync()
+        assertTrue(report.conflicts.isEmpty() && report.failed.isEmpty(), report.toString())
+    }
+
+    @Test fun firstSyncBringsBothSidesTogether() {
+        firstSync()
+        assertEquals("A", nc.text("a.md")); assertEquals("B", nc.text("notes/b.md"))
+        assertEquals("C", text("c.md")); assertEquals("D", text("sub/d.md"))
+        assertEquals(setOf("a.md", "c.md", "same.md", "notes", "notes/b.md", "sub", "sub/d.md"), store.allRecords().map { it.path }.toSet())
+        assertEquals(nc.nodes["a.md"]!!.fileId, store.record("a.md")!!.fileId)
+        assertEquals(nc.nodes["notes"]!!.fileId, store.record("notes")!!.fileId)
+        // The new small files went up in one bulk request.
+        assertEquals(1, nc.requests.count { it.method == "POST" })
+        assertTrue(plan().isEmpty, DryRun.format(plan()))
+    }
+
+    @Test fun editsAndDeletesOnBothSides() {
+        firstSync()
+        Thread.sleep(5); local("a.md", "A2")
+        nc.putFile("c.md", "C2")
+        File(root, "notes/b.md").delete()
+        nc.nodes.remove("sub/d.md")
+        val report = sync()
+        assertTrue(report.conflicts.isEmpty() && report.failed.isEmpty(), report.toString())
+        assertEquals("A2", nc.text("a.md"))
+        assertEquals("C2", text("c.md"))
+        assertNull(nc.nodes["notes/b.md"]); assertEquals(listOf("notes/b.md"), nc.trash)
+        assertFalse(File(root, "sub/d.md").exists())
+        assertEquals("D", File(trash, "2025-11-28T100000/sub/d.md").readText())
+        assertNull(store.record("notes/b.md")); assertNull(store.record("sub/d.md"))
+        assertTrue(plan().isEmpty, DryRun.format(plan()))
+    }
+
+    @Test fun serverChangedAfterThePlanIsAConflict() {
+        firstSync()
+        Thread.sleep(5); local("a.md", "mine")
+        val p = plan()
+        nc.putFile("a.md", "theirs")
+        val report = sync(plan = p)
+        assertEquals(listOf("a.md"), report.conflicts.map { it.path })
+        assertEquals("theirs", nc.text("a.md"))
+        assertEquals("mine", text("a.md"))
+    }
+
+    @Test fun phoneChangedAfterThePlanIsAConflict() {
+        firstSync()
+        nc.putFile("c.md", "server edit")
+        val p = plan()
+        Thread.sleep(5); local("c.md", "phone edit")
+        val report = executor().run(p)
+        assertEquals(listOf("c.md"), report.conflicts.map { it.path })
+        assertEquals("phone edit", text("c.md"))
+    }
+
+    @Test fun movesOnEitherSideKeepTheRecords() {
+        firstSync()
+        // Server renames a file (same file ID); the phone renames a folder.
+        val id = nc.nodes["c.md"]!!.fileId
+        synchronized(nc) { nc.nodes["c2.md"] = nc.nodes.remove("c.md")!! }
+        Files.move(File(root, "notes").toPath(), File(root, "notes2").toPath())
+        val report = sync()
+        assertTrue(report.conflicts.isEmpty() && report.failed.isEmpty(), report.toString())
+        assertEquals("C", text("c2.md")); assertFalse(File(root, "c.md").exists())
+        assertEquals("B", nc.text("notes2/b.md")); assertNull(nc.nodes["notes"])
+        assertEquals(id, store.record("c2.md")!!.fileId)
+        assertNotNull(store.record("notes2/b.md")); assertNull(store.record("notes/b.md"))
+        assertTrue(plan().isEmpty, DryRun.format(plan()))
+    }
+
+    @Test fun massDeletePausesUntilAllowed() {
+        firstSync()
+        File(root, "notes").deleteRecursively(); File(root, "a.md").delete()
+        val paused = sync(limit = 1)
+        assertEquals(MassDeletePause(2, 1), paused.paused)
+        assertTrue(paused.done.isEmpty())
+        assertEquals("B", nc.text("notes/b.md"))
+        val report = sync(limit = 1, allowMassDelete = true)
+        assertNull(report.paused)
+        assertNull(nc.nodes["notes"]); assertNull(nc.nodes["a.md"])
+    }
+
+    @Test fun aLocalFolderWithSomethingNewInItIsNotTrashed() {
+        firstSync()
+        nc.nodes.keys.filter { it.isAtOrUnder("sub") }.forEach { nc.nodes.remove(it) }
+        val p = plan()
+        local("sub/new.md", "added after the plan")
+        val report = executor().run(p)
+        assertEquals(listOf("sub"), report.conflicts.map { it.path })
+        assertEquals("added after the plan", text("sub/new.md"))
+        assertEquals("D", text("sub/d.md"))
+    }
+
+    @Test fun serverFolderChangedAfterThePlanIsNotDeleted() {
+        firstSync()
+        File(root, "sub").deleteRecursively()
+        val p = plan()
+        nc.putFile("sub/late.md", "added after the plan")
+        val report = sync(plan = p)
+        assertEquals(listOf("sub"), report.conflicts.map { it.path })
+        assertEquals("added after the plan", nc.text("sub/late.md"))
+    }
+
+    @Test fun trashMustBeOutsideThePair() {
+        val e = runCatching { Executor(store, Transfers(nc.dav(), chunkingV2 = false), root, File(root, ".trash")) }.exceptionOrNull()
+        assertTrue(e is IllegalArgumentException)
+    }
+}
