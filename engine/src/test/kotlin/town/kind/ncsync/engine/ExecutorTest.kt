@@ -199,6 +199,28 @@ class ExecutorTest {
         assertEquals(listOf(recent), executor().emptyTrash(keepDays = 0))
     }
 
+    @Test fun manyTransfersAtOnce() {
+        firstSync()
+        Thread.sleep(5)
+        for (i in 1..20) { nc.putFile("down/f$i.md", "server $i"); local("up/g$i.md", "phone $i") }
+        local("notes/b.md", "B edited")
+        nc.putFile("c.md", "C edited")
+        // Count requests in flight at once, on the client side.
+        val inFlight = java.util.concurrent.atomic.AtomicInteger(); var most = 0
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor { c ->
+            val n = inFlight.incrementAndGet(); synchronized(this) { most = maxOf(most, n) }
+            try { Thread.sleep(20); c.proceed(c.request()) } finally { inFlight.decrementAndGet() }
+        }.build()
+        val dav = nc.dav().let { WebDav(http, it.account, it.userId, "pair") }
+        val report = Executor(store, Transfers(dav, chunkingV2 = false, bulkUpload = false), root, trash, parallelism = 8).run(plan())
+        assertTrue(most in 2..8, "at most $most request(s) at once")
+        assertTrue(report.conflicts.isEmpty() && report.failed.isEmpty(), report.toString())
+        for (i in 1..20) { assertEquals("server $i", text("down/f$i.md")); assertEquals("phone $i", nc.text("up/g$i.md")) }
+        assertEquals("B edited", nc.text("notes/b.md")); assertEquals("C edited", text("c.md"))
+        assertEquals(nc.nodes["up/g7.md"]!!.etag, store.record("up/g7.md")!!.etag)
+        assertTrue(plan().isEmpty, DryRun.format(plan()))
+    }
+
     @Test fun trashMustBeOutsideThePair() {
         val e = runCatching { Executor(store, Transfers(nc.dav(), chunkingV2 = false), root, File(root, ".trash")) }.exceptionOrNull()
         assertTrue(e is IllegalArgumentException)

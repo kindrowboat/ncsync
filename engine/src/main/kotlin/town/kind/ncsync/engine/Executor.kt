@@ -1,5 +1,11 @@
 package town.kind.ncsync.engine
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -25,7 +31,8 @@ data class MassDeletePause(val files: Int, val limit: Int)
 /**
  * Carries out a [Plan] for one folder pair, in the plan's order (moves, folders,
  * transfers, deletes), and writes the [StateStore] record after each action, so
- * a run cut short leaves records that match what was really done.
+ * a run cut short leaves records that match what was really done. Transfers run
+ * [parallelism] at a time; everything else runs one by one.
  *
  * Safety:
  * - **Each action checks its side is still as the plan saw it**, just before it
@@ -53,6 +60,8 @@ class Executor(
     private val localTrash: File,
     private val massDeleteLimit: Int = 50,
     private val clock: () -> Long = System::currentTimeMillis,
+    /** How many transfers run at once. The [store] must be safe to use from several threads. */
+    private val parallelism: Int = 4,
 ) {
     init {
         require(!localTrash.canonicalFile.toPath().startsWith(localRoot.canonicalFile.toPath())) { "the trash folder must be outside the pair root" }
@@ -88,26 +97,44 @@ class Executor(
         val failed = mutableListOf<Pair<Action, String>>()
         val trashRun = File(localTrash, TRASH_NAME.format(Instant.ofEpochMilli(clock())))
 
+        // The report lists are shared by the parallel transfers.
         fun attempt(a: Action, body: () -> Unit) {
-            try { body(); done += a }
-            catch (e: PreconditionFailed) { conflicts += Action.Conflict(a.path, "changed on the server since the plan was made") }
-            catch (e: ChangedLocally) { conflicts += Action.Conflict(a.path, e.message!!) }
-            catch (e: DavException) { if (e.status == 401) throw e; failed += a to (e.message ?: "HTTP ${e.status}") }
-            catch (e: java.io.IOException) { failed += a to (e.message ?: e.toString()) }
+            val outcome: () -> Unit = try { body(); { done += a } }
+            catch (e: PreconditionFailed) { { conflicts += Action.Conflict(a.path, "changed on the server since the plan was made") } }
+            catch (e: ChangedLocally) { { conflicts += Action.Conflict(a.path, e.message!!) } }
+            catch (e: DavException) { if (e.status == 401) throw e; { failed += a to (e.message ?: "HTTP ${e.status}") } }
+            catch (e: java.io.IOException) { { failed += a to (e.message ?: e.toString()) } }
+            synchronized(done) { outcome() }
         }
 
-        // New small files go up together; everything else one by one, in order.
-        val newUploads = plan.actions.filterIsInstance<Action.Upload>().filter { it.ifMatch == null }
-        var newUploadsDone = false
+        // In the plan's order: moves and folders, then transfers, then deletes.
+        // The transfers (each its own path, their folders already made) run
+        // [parallelism] at a time; new small files go up together as one of them.
+        val isTransfer = { a: Action -> a is Action.Upload || a is Action.Download }
+        val before = plan.actions.takeWhile { !isTransfer(it) }
+        val transfers = plan.actions.drop(before.size).takeWhile(isTransfer)
+        val after = plan.actions.drop(before.size + transfers.size)
+        check((before + after).none(isTransfer)) { "the plan's transfers aren't together" }
 
-        for (a in plan.actions) when (a) {
-            is Action.Upload -> if (a.ifMatch == null) {
-                if (!newUploadsDone) { newUploadsDone = true; uploadNew(newUploads, done, conflicts, failed) }
-            } else attempt(a) { upload(a) }
-            is Action.Conflict -> {}
-            else -> attempt(a) { runOne(a, local, remote, trashRun) }
+        fun sequential(actions: List<Action>) {
+            for (a in actions) if (a !is Action.Conflict) attempt(a) { runOne(a, local, remote, trashRun) }
         }
+        sequential(before)
+        val newUploads = transfers.filterIsInstance<Action.Upload>().filter { it.ifMatch == null }
+        val tasks: List<() -> Unit> = transfers.filter { it !in newUploads }.map { a ->
+            { attempt(a) { if (a is Action.Upload) upload(a) else runOne(a, local, remote, trashRun) } }
+        } + if (newUploads.isEmpty()) emptyList() else listOf({ uploadNew(newUploads, done, conflicts, failed) })
+        inParallel(tasks)
+        sequential(after)
         return RunReport(done, conflicts, failed)
+    }
+
+    /** Runs [tasks], [parallelism] at a time, and waits for them all. The first exception is rethrown. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun inParallel(tasks: List<() -> Unit>) {
+        if (parallelism <= 1 || tasks.size <= 1) { tasks.forEach { it() }; return }
+        val io = Dispatchers.IO.limitedParallelism(parallelism)
+        runBlocking { coroutineScope { tasks.map { t -> async(io) { t() } }.awaitAll() } }
     }
 
     /**
@@ -198,10 +225,10 @@ class Executor(
         val stats = mutableMapOf<RelPath, Pair<Long, Long>>()
         val ready = actions.filter { a ->
             try { stats[a.path] = statFile(a.path, file(a.path)); true }
-            catch (e: ChangedLocally) { conflicts += Action.Conflict(a.path, e.message!!); false }
+            catch (e: ChangedLocally) { synchronized(done) { conflicts += Action.Conflict(a.path, e.message!!) }; false }
         }
         val results = transfers.uploadNew(ready.map { it.path to file(it.path) })
-        for (a in ready) results.getValue(a.path).fold(
+        synchronized(done) { for (a in ready) results.getValue(a.path).fold(
             onSuccess = { res -> val (m, s) = stats.getValue(a.path); putUploaded(a.path, res, m, s, null); done += a },
             onFailure = { e ->
                 when (e) {
@@ -209,7 +236,7 @@ class Executor(
                     else -> failed += a to (e.message ?: e.toString())
                 }
             },
-        )
+        ) }
     }
 
     private fun putUploaded(path: RelPath, res: TransferResult, mtime: Long, size: Long, knownId: Long?) {
