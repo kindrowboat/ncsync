@@ -75,13 +75,25 @@ class ChangeWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         val uris = triggeredContentUris
         // An empty list means too many changes to list: treat that as relevant.
         val paths = uris.map { pathOf(it) }
-        val relevant = uris.isEmpty() || paths.any { it == null || it == pair.localPath || it.startsWith(pair.localPath + "/") }
-        Log.d(TAG, "change trigger: ${uris.size} uri(s), relevant=$relevant")
+        val inPair = paths.filter { it == null || it == pair.localPath || it.startsWith(pair.localPath + "/") }
+        // Our own downloads and folders fire the trigger too. A path whose file still
+        // matches its sync record (mtime and size) is that echo, so it alone doesn't
+        // queue a sync. A row that's gone (null) may be a delete, so it always counts.
+        val dao = SyncDb.get(applicationContext).dao()
+        val relevant = uris.isEmpty() || inPair.any { it == null || !isOwnEcho(dao, pairId, pair.localPath, it) }
+        Log.d(TAG, "change trigger: ${uris.size} uri(s), ${inPair.size} in the pair, relevant=$relevant")
         if (relevant) SyncWorker.syncNow(applicationContext, pairId, source = ChangeSource.CONTENT_TRIGGER)
         // Re-arm. This worker is still running, so APPEND queues the next one behind it
         // (REPLACE would cancel this one); the next one waits for the next change.
         Triggers.armChange(applicationContext, pairId, ExistingWorkPolicy.APPEND_OR_REPLACE)
         Result.success()
+    }
+
+    private fun isOwnEcho(dao: town.kind.ncsync.data.SyncDao, pairId: Long, root: String, path: String): Boolean {
+        if (path == root) return false
+        val rec = dao.record(pairId, path.removePrefix("$root/")) ?: return false
+        val f = java.io.File(path)
+        return if (rec.isDir) f.isDirectory else f.isFile && f.lastModified() == rec.localMtime && f.length() == rec.localSize
     }
 
     /** The file's path, or null if its row is gone (a delete or the old half of a rename). */

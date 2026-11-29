@@ -48,6 +48,13 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    // Live mode also runs while the app is on screen (a rotation doesn't count as leaving).
+    override fun onStart() { super.onStart(); LiveService.appOpen = true; LiveService.refresh(this) }
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) { LiveService.appOpen = false; LiveService.refresh(this) }
+    }
 }
 
 @Composable

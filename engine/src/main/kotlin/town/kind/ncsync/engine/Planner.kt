@@ -133,7 +133,7 @@ object DryRun {
         return "${up.size} upload(s) (${human(up.sumOf { it.size })}), ${down.size} download(s) (${human(down.sumOf { it.size })}), " +
             "${plan.localDeletes.size} delete(s) on phone, ${plan.remoteDeletes.size} on server, " +
             "${a.count { it is Action.MoveLocal || it is Action.MoveRemote }} move(s), ${plan.conflicts.size} conflict(s), " +
-            "${a.count { it is Action.Adopt }} already in sync"
+            "${a.count { it is Action.Adopt } + plan.classification.changes.count { it is Change.Unchanged }} already in sync"
     }
 
     private fun label(a: Action) = when (a) {

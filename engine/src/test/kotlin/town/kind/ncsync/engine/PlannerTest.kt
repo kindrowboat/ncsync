@@ -23,6 +23,16 @@ class PlannerTest {
         )
     }
 
+    @Test fun summaryCountsUnchangedAsInSync() {
+        val p = plan(
+            listOf(Fx.ld("d"), Fx.lf("d/a.md")),
+            listOf(Fx.rd("d", 1), Fx.rf("d/a.md", 2)),
+            listOf(Fx.recd("d", 1), Fx.recf("d/a.md", 2)),
+        )
+        assertTrue(p.actions.isEmpty(), p.actions.toString())
+        assertTrue(DryRun.summary(p).endsWith("2 already in sync"), DryRun.summary(p))
+    }
+
     @Test fun uploadsCarryTheRecordedEtag() {
         val p = plan(listOf(Fx.lf("a.md", size = 20)), listOf(Fx.rf("a.md", 1, etag = "E")), listOf(Fx.recf("a.md", 1, etag = "E")))
         assertEquals(listOf<Action>(Action.Upload("a.md", 20, "E")), p.actions)

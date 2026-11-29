@@ -28,6 +28,10 @@ import java.util.concurrent.TimeUnit
  * from the content trigger, as in idle mode. Every message queues the pair's
  * one sync ([SyncWorker.syncNow]); the remote listing then walks only the
  * folders whose ETag changed. Our own uploads echo back as one empty sync.
+ *
+ * It runs while the "Live mode" toggle is on, and also while the app is on
+ * screen ([appOpen]), so changes show up at once as you watch. The toggle
+ * survives a reboot through [BootReceiver].
  */
 class LiveService : Service() {
     private val work = Executors.newSingleThreadExecutor()
@@ -37,7 +41,7 @@ class LiveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!isOn(this)) { stopSelf(); return START_NOT_STICKY }
+        if (!wanted(this)) { stopSelf(); return START_NOT_STICKY }
         ServiceCompat.startForeground(this, NOTE_ID, note("Connecting to the server…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         if (push == null) work.execute { connect() }
         return START_STICKY
@@ -46,7 +50,8 @@ class LiveService : Service() {
     private fun connect() {
         val pair = SyncDb.get(this).dao().firstPair()
         val account = CredentialStore(this).load()
-        if (pair == null || account == null) { update("Live mode needs a signed-in account and a folder pair."); return }
+        // Nothing to listen for yet (the app was opened before setup): go quietly.
+        if (pair == null || account == null) { stopSelf(); return }
         val client = OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).pingInterval(0, TimeUnit.SECONDS).build().also { http = it }
         val ws = runCatching { ServerProbe.detect(client, account).pushWebSocket }.getOrElse {
             Log.w(TAG, "live: server check failed: $it")
@@ -56,7 +61,7 @@ class LiveService : Service() {
         if (ws == null) { update("This server has no Client Push (notify_push), so changes there arrive every 15 minutes."); return }
         push = PushClient(client, account, ws, object : PushClient.Listener {
             override fun onConnected(firstTime: Boolean) {
-                update("Listening for changes on the server.")
+                update(if (isOn(this@LiveService)) "Listening for changes on the server." else "Listening while ncsync is open.")
                 // Catch up on anything that changed before we were listening.
                 if (firstTime) SyncWorker.syncNow(this@LiveService, pair.id, source = ChangeSource.PUSH)
             }
@@ -96,12 +101,22 @@ class LiveService : Service() {
         private const val NOTE_ID = 1
         private const val PREFS = "live"
 
+        /** Set by [MainActivity] while it's on screen. */
+        @Volatile var appOpen = false
+
         fun isOn(context: Context) = context.getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("on", false)
+
+        private fun wanted(context: Context) = appOpen || isOn(context)
 
         fun set(context: Context, on: Boolean) {
             context.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("on", on).apply()
+            refresh(context)
+        }
+
+        /** Starts or stops the service to match the toggle and [appOpen]. */
+        fun refresh(context: Context) {
             val i = Intent(context, LiveService::class.java)
-            if (on) ContextCompat.startForegroundService(context, i) else context.stopService(i)
+            if (wanted(context)) ContextCompat.startForegroundService(context, i) else context.stopService(i)
         }
     }
 }
