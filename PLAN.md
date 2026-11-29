@@ -109,6 +109,7 @@ Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database)
   - *A side effect of the folder-delete check, agreed by Ko-op 2026-11-28:* a server folder holding files the app doesn't sync (no records) becomes a conflict instead of being deleted. That keeps files ncsync never knew about from going to the trash unseen. Third `sync-test` on May First (run-20261128-200000), with 4 at a time: all checks passed. Its syncs have only one or two transfers each, though, so it shows nothing broke rather than that parallel transfers help.
 
 **3. Android shell.** Server address entry and Login Flow v2, folder-pair setup, the all-files permission, manual "sync now" and a sync log screen.
+- *Status 2026-11-28, session 7:* **Login Flow v2** is in the engine (`LoginFlow`: `start`, `poll`, `await`) and unit-tested against a mock server (95 tests pass). The poll token goes only to the server the user typed; a poll endpoint on another host is refused. The User-Agent names the app in the user's "Devices & sessions" list. Not yet tried on May First, and there's no Android module yet (it would follow the probe: minSdk 30, package `town.kind.ncsync`, in this Gradle build).
 
 **4. Triggers.** Idle mode (content trigger + periodic job), then live mode (foreground service, push, observers).
 
