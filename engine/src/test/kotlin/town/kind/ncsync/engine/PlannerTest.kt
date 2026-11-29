@@ -84,6 +84,13 @@ class PlannerTest {
         assertTrue("upload (2):" in text && "  up.md  (2.0 KB, new)" in text, text)
     }
 
+    @Test fun dryRunSaysWhyADeletedFileGoesBackUp() {
+        // Deleted on the server, edited on the phone: uploaded again, but not "new".
+        val p = plan(listOf(Fx.lf("kept.md", mtime = 2000)), emptyList(), listOf(Fx.recf("kept.md", 1)))
+        assertEquals(listOf(Action.Upload("kept.md", 10, null)), p.actions)
+        assertTrue("  kept.md  (10 B, deleted on the server but changed on the phone)" in DryRun.format(p), DryRun.format(p))
+    }
+
     @Test fun nothingToDo() {
         val p = plan(listOf(Fx.lf("a.md")), listOf(Fx.rf("a.md", 1)), listOf(Fx.recf("a.md", 1)))
         assertTrue(p.isEmpty)

@@ -104,6 +104,7 @@ object Planner {
 object DryRun {
     fun format(plan: Plan, maxPerSection: Int = 200): String = buildString {
         val groups = plan.actions.groupBy { label(it) }
+        val restored = plan.classification.changes.filterIsInstance<Change.DeletedRemote>().map { it.path }.toSet()
         val order = listOf("move on phone", "move on server", "make folder on phone", "make folder on server",
             "upload", "download", "delete on phone", "delete on server", "CONFLICT", "already in sync", "forget")
         appendLine("Dry run: nothing will be changed.")
@@ -112,7 +113,7 @@ object DryRun {
             val acts = groups[label] ?: continue
             appendLine()
             appendLine("$label (${acts.size}):")
-            acts.take(maxPerSection).forEach { appendLine("  " + line(it)) }
+            acts.take(maxPerSection).forEach { appendLine("  " + line(it, restored)) }
             if (acts.size > maxPerSection) appendLine("  … and ${acts.size - maxPerSection} more")
         }
         val ign = plan.classification.ignored
@@ -149,10 +150,15 @@ object DryRun {
         is Action.Forget -> "forget"
     }
 
-    private fun line(a: Action) = when (a) {
+    /** [restored]: paths deleted on the server but changed on the phone, so uploaded again. */
+    private fun line(a: Action, restored: Set<RelPath>) = when (a) {
         is Action.MoveLocal -> "${a.from} → ${a.path}"
         is Action.MoveRemote -> "${a.from} → ${a.path}"
-        is Action.Upload -> "${a.path}  (${human(a.size)}${if (a.ifMatch == null) ", new" else ""})"
+        is Action.Upload -> "${a.path}  (${human(a.size)}${when {
+            a.ifMatch != null -> ""
+            a.path in restored -> ", deleted on the server but changed on the phone"
+            else -> ", new"
+        }})"
         is Action.Download -> "${a.path}  (${human(a.size)})"
         is Action.DeleteLocal -> a.path + if (a.isDir) "/" else ""
         is Action.DeleteRemote -> a.path + if (a.isDir) "/" else ""
