@@ -5,6 +5,10 @@
     <!-- Folder pairs can be anywhere in shared storage (an Obsidian vault, say),
          so the app asks for all-files access rather than one folder at a time. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- Live mode: a foreground service holds the server's push socket. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- No backups: the app password's key stays in this phone's Keystore, so
          a restored or transferred copy of the ciphertext couldn't be read
@@ -23,5 +27,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- specialUse, not dataSync: dataSync services are cut off after 6 hours a day
+             on Android 15+, and live mode is meant to stay on for as long as it's switched on. -->
+        <service
+            android:name=".LiveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Holds a Nextcloud push connection so that files changed on the server sync to the phone within seconds." />
+        </service>
     </application>
 </manifest>

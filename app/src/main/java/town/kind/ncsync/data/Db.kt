@@ -68,6 +68,7 @@ data class RunRow(
 interface SyncDao {
     @Query("SELECT * FROM pair ORDER BY id LIMIT 1") fun firstPairFlow(): Flow<PairRow?>
     @Query("SELECT * FROM pair WHERE id = :id") fun pair(id: Long): PairRow?
+    @Query("SELECT * FROM pair ORDER BY id LIMIT 1") fun firstPair(): PairRow?
     @Insert fun insertPair(p: PairRow): Long
     @Query("DELETE FROM pair WHERE id = :id") fun deletePair(id: Long)
 

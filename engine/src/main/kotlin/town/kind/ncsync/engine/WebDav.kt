@@ -27,7 +27,7 @@ import javax.xml.parsers.DocumentBuilderFactory
  * A Nextcloud account: the server address the user typed, the login name and
  * an app password. Nothing about the server is assumed; see [ServerProbe].
  */
-class Account(serverUrl: String, val loginName: String, appPassword: String) {
+class Account(serverUrl: String, val loginName: String, internal val appPassword: String) {
     /** Normalised: no trailing slash, so a server in a subfolder (`https://host/nextcloud`) works. */
     val server: HttpUrl = normalise(serverUrl)
     internal val authHeader: String = Credentials.basic(loginName, appPassword, Charsets.UTF_8)

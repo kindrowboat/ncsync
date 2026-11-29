@@ -1,0 +1,107 @@
+package town.kind.ncsync
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.IBinder
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import okhttp3.OkHttpClient
+import town.kind.ncsync.data.SyncDb
+import town.kind.ncsync.engine.ChangeSource
+import town.kind.ncsync.engine.PushClient
+import town.kind.ncsync.engine.ServerProbe
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/**
+ * Live mode: a foreground service that holds the server's push socket, so a
+ * change on the server is synced within about 20 s (the server batches its
+ * messages) instead of at the next 15-minute check. Local changes still come
+ * from the content trigger, as in idle mode. Every message queues the pair's
+ * one sync ([SyncWorker.syncNow]); the remote listing then walks only the
+ * folders whose ETag changed. Our own uploads echo back as one empty sync.
+ */
+class LiveService : Service() {
+    private val work = Executors.newSingleThreadExecutor()
+    private var http: OkHttpClient? = null
+    private var push: PushClient? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!isOn(this)) { stopSelf(); return START_NOT_STICKY }
+        ServiceCompat.startForeground(this, NOTE_ID, note("Connecting to the server…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        if (push == null) work.execute { connect() }
+        return START_STICKY
+    }
+
+    private fun connect() {
+        val pair = SyncDb.get(this).dao().firstPair()
+        val account = CredentialStore(this).load()
+        if (pair == null || account == null) { update("Live mode needs a signed-in account and a folder pair."); return }
+        val client = OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).pingInterval(0, TimeUnit.SECONDS).build().also { http = it }
+        val ws = runCatching { ServerProbe.detect(client, account).pushWebSocket }.getOrElse {
+            Log.w(TAG, "live: server check failed: $it")
+            update("Couldn't reach the server; live mode will try again when it restarts.")
+            return
+        }
+        if (ws == null) { update("This server has no Client Push (notify_push), so changes there arrive every 15 minutes."); return }
+        push = PushClient(client, account, ws, object : PushClient.Listener {
+            override fun onConnected(firstTime: Boolean) {
+                update("Listening for changes on the server.")
+                // Catch up on anything that changed before we were listening.
+                if (firstTime) SyncWorker.syncNow(this@LiveService, pair.id, source = ChangeSource.PUSH)
+            }
+            override fun onChange(fileIds: List<Long>?) {
+                Log.d(TAG, "push: ${fileIds?.size ?: "unknown"} id(s)")
+                SyncWorker.syncNow(this@LiveService, pair.id, source = ChangeSource.PUSH)
+            }
+            override fun onDisconnected(reason: String) { Log.w(TAG, "push: disconnected: $reason"); update("Reconnecting to the server…") }
+            override fun onRefused(message: String) { update("The server refused the push sign-in: $message") }
+        }).also { it.start() }
+    }
+
+    override fun onDestroy() {
+        push?.close(); push = null
+        http?.let { it.dispatcher.executorService.shutdown(); it.connectionPool.evictAll() }
+        work.shutdownNow()
+    }
+
+    private fun update(text: String) = getSystemService(NotificationManager::class.java).notify(NOTE_ID, note(text))
+
+    private fun note(text: String): Notification {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(CHANNEL, "Live mode", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        return NotificationCompat.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentTitle("ncsync live")
+            .setContentText(text)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .build()
+    }
+
+    companion object {
+        private const val TAG = "ncsync"
+        private const val CHANNEL = "live"
+        private const val NOTE_ID = 1
+        private const val PREFS = "live"
+
+        fun isOn(context: Context) = context.getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("on", false)
+
+        fun set(context: Context, on: Boolean) {
+            context.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("on", on).apply()
+            val i = Intent(context, LiveService::class.java)
+            if (on) ContextCompat.startForegroundService(context, i) else context.stopService(i)
+        }
+    }
+}

@@ -1,6 +1,14 @@
 package town.kind.ncsync
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.Switch
+import androidx.compose.ui.Alignment
+import androidx.core.content.ContextCompat
 import android.content.Intent
 import android.net.Uri
 import android.os.Environment
@@ -80,7 +88,7 @@ class PairModel(private val app: Application) : AndroidViewModel(app) {
     fun syncNow(allowMassDelete: Boolean = false) { pair.value?.let { p -> viewModelScope.launch(Dispatchers.IO) { SyncWorker.syncNow(app, p.id, allowMassDelete) } } }
 
     /** Forgets the pair and its sync records here. No files are touched on either side. */
-    fun forget() { pair.value?.let { p -> Triggers.disarm(app, p.id); viewModelScope.launch(Dispatchers.IO) { dao.forgetPair(p.id) } } }
+    fun forget() { pair.value?.let { p -> Triggers.disarm(app, p.id); LiveService.set(app, false); viewModelScope.launch(Dispatchers.IO) { dao.forgetPair(p.id) } } }
 }
 
 @Composable
@@ -118,6 +126,7 @@ fun PairSection(model: PairModel = viewModel()) {
 
     Text("${p.localPath}\n⇄ ${p.remotePath} on the server")
     Text("Syncs when files in the folder change, and every 15 minutes for changes on the server.", style = MaterialTheme.typography.bodySmall)
+    LiveSwitch()
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Button(onClick = { model.syncNow() }, enabled = !syncing) { Text(if (syncing) "Syncing…" else "Sync now") }
         OutlinedButton(onClick = { model.forget() }, enabled = !syncing) { Text("Forget pair") }
@@ -142,6 +151,27 @@ private fun RunCard(r: RunRow) {
             Text("${r.done} done, ${r.conflicts} conflict(s), ${r.failed} failed",
                 modifier = Modifier.padding(horizontal = 12.dp))
             Text(r.detail, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp))
+        }
+    }
+}
+
+@Composable
+private fun LiveSwitch() {
+    val context = LocalContext.current
+    var on by rememberSaveable { mutableStateOf(LiveService.isOn(context)) }
+    // The service's notification needs this on Android 13+; live mode works without it, just unseen.
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> LiveService.set(context, true); on = true }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Switch(checked = on, onCheckedChange = { want ->
+            if (want && Build.VERSION.SDK_INT >= 33 &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) ask.launch(Manifest.permission.POST_NOTIFICATIONS)
+            else { LiveService.set(context, want); on = want }
+        })
+        Column {
+            Text("Live mode")
+            Text("Hears changes on the server within seconds. Keeps a notification up and uses a little more battery.",
+                style = MaterialTheme.typography.bodySmall)
         }
     }
 }
