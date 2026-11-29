@@ -25,7 +25,6 @@ class TransfersTest {
     private val files = mutableMapOf<String, Pair<ByteArray, String>>()   // rel -> (content, etag)
     private val uploads = mutableMapOf<String, MutableMap<String, ByteArray>>()  // upload id -> chunk -> bytes
     private var nextEtag = 1
-    private var moveHonoursIfMatch = true
     private lateinit var dir: File
 
     private val filesBase = "/cloud/remote.php/dav/files/user-7/pair/"
@@ -96,7 +95,8 @@ class TransfersTest {
             req.method == "PUT" -> { uploads[id]!![name] = req.body.readByteArray(); MockResponse().setResponseCode(201) }
             req.method == "MOVE" && name == ".file" -> {
                 val rel = java.net.URLDecoder.decode(req.getHeader("Destination")!!.substringAfter(filesBase), "UTF-8")
-                if (moveHonoursIfMatch && preconditionFails(req, rel)) return MockResponse().setResponseCode(412)
+                // Like Nextcloud: preconditions on this MOVE are tested against the source, so they fail.
+                if (req.getHeader("If-None-Match") != null || req.getHeader("If-Match") != null) return MockResponse().setResponseCode(412)
                 val bytes = uploads.remove(id)!!.values.fold(ByteArray(0)) { a, b -> a + b }
                 assertEquals(req.getHeader("OC-Total-Length")!!.toInt(), bytes.size)
                 put(rel, bytes)
@@ -201,7 +201,7 @@ class TransfersTest {
         assertEquals(listOf("00001", "00002", "00003"), chunkPuts.map { it.requestUrl!!.pathSegments.last() })
         assertTrue(chunkPuts.all { it.getHeader("OC-Total-Length") == "10" && it.getHeader("Destination")!!.endsWith("/pair/sub/big.bin") })
         val move = requests.last()
-        assertEquals("MOVE", move.method); assertEquals("*", move.getHeader("If-None-Match"))
+        assertEquals("MOVE", move.method); assertNull(move.getHeader("If-None-Match"))
         assertEquals(files["sub/big.bin"]!!.second, res.etag)
         assertTrue(uploads.isEmpty())
     }
@@ -215,8 +215,14 @@ class TransfersTest {
         assertEquals(listOf("00002", "00003"), requests.filter { it.method == "PUT" }.map { it.requestUrl!!.pathSegments.last() })
     }
 
-    @Test fun chunkedUploadChecksTheDestinationEvenIfMoveIgnoresIfMatch() {
-        moveHonoursIfMatch = false
+    @Test fun chunkedReplaceChecksTheDestinationBeforeMove() {
+        val current = put("big.bin", "v1".toByteArray())
+        transfers().upload("big.bin", local("big.bin", "0123456789"), ifMatch = current)
+        assertEquals("0123456789", String(files["big.bin"]!!.first))
+        assertNull(requests.last().getHeader("If-Match"))
+    }
+
+    @Test fun chunkedUploadRefusesANewerServerCopy() {
         val etag = put("big.bin", "old".toByteArray())
         put("big.bin", "someone else's".toByteArray())
         assertFailsWith<PreconditionFailed> { transfers().upload("big.bin", local("big.bin", "0123456789"), ifMatch = etag) }

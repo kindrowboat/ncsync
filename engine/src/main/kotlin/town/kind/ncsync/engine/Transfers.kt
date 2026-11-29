@@ -42,6 +42,8 @@ class Transfers(
     private val chunkingV2: Boolean,
     private val chunkSize: Long = 10L * 1024 * 1024,
     private val chunkedFrom: Long = chunkSize,
+    /** Off only in tests: without it a chunked upload can overwrite a newer server copy. */
+    private val checkDestinationFirst: Boolean = true,
 ) {
     // ---- downloads ----
 
@@ -134,14 +136,16 @@ class Transfers(
             dav.execute(req).use { r -> if (r.code !in 200..299) throw httpError(r, "PUT chunk $name of /$rel") }
         }
 
-        // The server may or may not apply If-Match on the final MOVE to the
-        // destination, so check the destination first as well.
-        val now = dav.stat(rel)
-        if (if (ifMatch == null) now != null else now?.etag != ifMatch) throw PreconditionFailed(rel)
+        // Nextcloud tests If-Match and If-None-Match on this MOVE against the source
+        // (the assembled .file), not the destination: with either header it answers 412
+        // (seen on May First, 2026-11-28). So the MOVE carries no precondition, and the
+        // destination is checked just before it. That leaves a short race window.
+        val now = if (checkDestinationFirst) dav.stat(rel) else null
+        if (checkDestinationFirst && if (ifMatch == null) now != null else now?.etag != ifMatch) throw PreconditionFailed(rel)
 
         val req = request(dav.uploadUrl(id, ".file")).method("MOVE", null)
             .header("Destination", destination).header("OC-Total-Length", total.toString())
-            .precondition(ifMatch).mtime(source).build()
+            .mtime(source).build()
         dav.execute(req).use { r -> return finished(r, rel, total, "MOVE") }
     }
 
