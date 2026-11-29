@@ -1,0 +1,142 @@
+package town.kind.ncsync
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import android.os.Environment
+import android.provider.Settings
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.work.WorkInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import town.kind.ncsync.data.PairRow
+import town.kind.ncsync.data.RunRow
+import town.kind.ncsync.data.SyncDb
+import java.io.File
+import java.text.DateFormat
+import java.util.Date
+
+/** One folder pair for now (several come later): set it up, sync it, see what each run did. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class PairModel(private val app: Application) : AndroidViewModel(app) {
+    private val dao = SyncDb.get(app).dao()
+
+    val pair: StateFlow<PairRow?> = dao.firstPairFlow().stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val runs: StateFlow<List<RunRow>> = pair.flatMapLatest { p -> p?.let { dao.runsFlow(it.id) } ?: flowOf(emptyList()) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val syncing: StateFlow<Boolean> = pair.flatMapLatest { p ->
+        p?.let { SyncWorker.isRunning(app, it.id).map { infos -> infos.any { i -> !i.state.isFinished } } } ?: flowOf(false)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    /** Null if the pair was saved; otherwise why not. */
+    fun save(localPath: String, remotePath: String, done: (String?) -> Unit) {
+        val local = localPath.trim().trimEnd('/')
+        val remote = remotePath.trim().trim('/')
+        when {
+            !local.startsWith("/") -> return done("The phone folder needs a full path, starting with /storage/emulated/0/.")
+            remote.isEmpty() -> return done("Choose a folder on the server; syncing all your files isn't supported.")
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val err = if (!File(local).isDirectory) "There's no folder at $local." else { dao.insertPair(PairRow(localPath = local, remotePath = remote)); null }
+            launch(Dispatchers.Main) { done(err) }
+        }
+    }
+
+    fun syncNow(allowMassDelete: Boolean = false) { pair.value?.let { SyncWorker.syncNow(app, it.id, allowMassDelete) } }
+
+    /** Forgets the pair and its sync records here. No files are touched on either side. */
+    fun forget() { pair.value?.let { p -> viewModelScope.launch(Dispatchers.IO) { dao.forgetPair(p.id) } } }
+}
+
+@Composable
+fun PairSection(model: PairModel = viewModel()) {
+    val context = LocalContext.current
+    var allFiles by rememberSaveable { mutableStateOf(Environment.isExternalStorageManager()) }
+    LifecycleResumeEffect(Unit) { allFiles = Environment.isExternalStorageManager(); onPauseOrDispose {} }
+    val pair by model.pair.collectAsState()
+    val runs by model.runs.collectAsState()
+    val syncing by model.syncing.collectAsState()
+
+    HorizontalDivider()
+    Text("Folder pair", style = MaterialTheme.typography.titleMedium)
+    if (!allFiles) {
+        Text("ncsync needs access to all files, so a pair can be any folder on the phone (an Obsidian vault, say).")
+        Button(onClick = {
+            context.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${context.packageName}")))
+        }) { Text("Allow access to all files") }
+        return
+    }
+
+    val p = pair
+    if (p == null) {
+        var local by rememberSaveable { mutableStateOf("/storage/emulated/0/") }
+        var remote by rememberSaveable { mutableStateOf("") }
+        var error by rememberSaveable { mutableStateOf<String?>(null) }
+        Text("The first sync only adds: a file on one side goes to the other, a file on both that differs is left as a conflict, and nothing is deleted.")
+        OutlinedTextField(local, { local = it }, label = { Text("Folder on the phone") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(remote, { remote = it }, label = { Text("Folder on the server") }, placeholder = { Text("ncsync-test/phone") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        Button(onClick = { model.save(local, remote) { error = it } }) { Text("Save pair") }
+        return
+    }
+
+    Text("${p.localPath}\n⇄ ${p.remotePath} on the server")
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Button(onClick = { model.syncNow() }, enabled = !syncing) { Text(if (syncing) "Syncing…" else "Sync now") }
+        OutlinedButton(onClick = { model.forget() }, enabled = !syncing) { Text("Forget pair") }
+    }
+    runs.firstOrNull()?.pausedDeletes?.let { n ->
+        Text("The last run stopped before deleting $n files. Check the server's trash and the phone folder, then:", color = MaterialTheme.colorScheme.error)
+        OutlinedButton(onClick = { model.syncNow(allowMassDelete = true) }, enabled = !syncing) { Text("Run it anyway, deleting $n files") }
+    }
+
+    Text("Sync log", style = MaterialTheme.typography.titleSmall)
+    if (runs.isEmpty()) Text("No runs yet.")
+    runs.forEach { r -> RunCard(r) }
+}
+
+@Composable
+private fun RunCard(r: RunRow) {
+    val fmt = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM)
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth().then(Modifier), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("${fmt.format(Date(r.startedAt))} · ${"%.1f".format((r.finishedAt - r.startedAt) / 1000.0)} s",
+                style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(start = 12.dp, top = 8.dp, end = 12.dp))
+            Text("${r.done} done, ${r.conflicts} conflict(s), ${r.failed} failed",
+                modifier = Modifier.padding(horizontal = 12.dp))
+            Text(r.detail, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp))
+        }
+    }
+}

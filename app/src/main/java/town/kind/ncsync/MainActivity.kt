@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -61,7 +63,7 @@ fun SignInScreen(model: SignInModel = viewModel()) {
     }
 
     Column(
-        Modifier.safeDrawingPadding().padding(24.dp).fillMaxWidth(),
+        Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(24.dp).fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Text("ncsync", style = MaterialTheme.typography.headlineMedium)
@@ -94,6 +96,7 @@ fun SignInScreen(model: SignInModel = viewModel()) {
                 Text("To remove ncsync's access entirely, also revoke \"ncsync (Android)\" under Settings › Security › Devices & sessions on the server.",
                     style = MaterialTheme.typography.bodySmall)
                 OutlinedButton(onClick = { model.signOut() }) { Text("Sign out on this phone") }
+                PairSection()
             }
         }
     }

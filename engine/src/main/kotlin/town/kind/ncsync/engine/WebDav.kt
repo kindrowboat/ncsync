@@ -328,12 +328,17 @@ class WebDav(
         fun parseHttpDate(s: String): Long? =
             runCatching { ZonedDateTime.parse(s, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() }.getOrNull()
 
+        // Android's parser rejects these features (ParserConfigurationException), so
+        // each is tried and skipped where unsupported. The entity resolver works on
+        // both: no server reply can make the parser fetch an external entity.
         private fun secureDocumentBuilder() = DocumentBuilderFactory.newInstance().apply {
             isNamespaceAware = true
-            setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+            runCatching { setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
             runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
             isExpandEntityReferences = false
-        }.newDocumentBuilder()
+        }.newDocumentBuilder().apply {
+            setEntityResolver { _, systemId -> throw org.xml.sax.SAXException("external entity refused: $systemId") }
+        }
 
         private fun escapeXml(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     }
