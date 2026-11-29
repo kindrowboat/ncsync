@@ -9,6 +9,7 @@ import town.kind.ncsync.engine.IgnoreRule
 import town.kind.ncsync.engine.IgnoreRules
 import town.kind.ncsync.engine.InMemoryStateStore
 import town.kind.ncsync.engine.LocalScanner
+import town.kind.ncsync.engine.LoginFlow
 import town.kind.ncsync.engine.Records
 import town.kind.ncsync.engine.RemoteEntry
 import town.kind.ncsync.engine.RemoteIndex
@@ -32,8 +33,12 @@ import kotlin.system.exitProcess
  * The app password comes from NCSYNC_APP_PASSWORD, or is asked for at a
  * hidden prompt. It is never printed or saved.
  */
-private const val USAGE = """ncsync-dev: checks of the sync engine against a real server (read-only except write-test and sync-test).
+private const val USAGE = """ncsync-dev: checks of the sync engine against a real server (read-only except write-test, sync-test and cleanup).
 
+  ncsync-dev login    [--server URL]
+             Signs in with Login Flow v2: opens the server's sign-in page in the browser, waits for
+             you to approve, then checks the new app password works. It shows as "ncsync" in
+             Settings > Security > Devices & sessions. Not printed or kept; revoke it there after.
   ncsync-dev probe    [--server URL] [--user LOGIN]
   ncsync-dev dry-run  [--server URL] [--user LOGIN] --remote FOLDER --local DIR [--state FILE] [--ignore PATTERN]... [--ignore-file FILE]
   ncsync-dev baseline [--server URL] [--user LOGIN] --remote FOLDER --local DIR --state FILE [--ignore ...]
@@ -41,6 +46,11 @@ private const val USAGE = """ncsync-dev: checks of the sync engine against a rea
   ncsync-dev write-test [--server URL] [--user LOGIN] --remote FOLDER
              WRITES to the server: makes FOLDER/write-test/run-<time>/ and tests uploads and
              downloads there. Deletes nothing. Use a test folder only.
+
+  ncsync-dev cleanup [--server URL] [--user LOGIN] --remote FOLDER
+             DELETES on the server: lists FOLDER/write-test/run-* and FOLDER/sync-test/run-*
+             and the trash items from them, asks, then moves the folders to the trash and
+             deletes those trash items for good. Nothing outside those folders.
 
   ncsync-dev sync-test [--server URL] [--user LOGIN] --remote FOLDER [--many N]
              WRITES to the server: syncs a temporary local folder with FOLDER/sync-test/run-<time>/
@@ -64,12 +74,14 @@ fun main(args: Array<String>) {
     val opts = parse(args.drop(1))
     fun need(k: String) = opts[k]?.firstOrNull() ?: fail("missing --$k")
 
-    if (cmd !in setOf("probe", "dry-run", "baseline", "write-test", "sync-test")) fail("unknown command: $cmd\n\n$USAGE")
+    if (cmd !in setOf("login", "cleanup", "probe", "dry-run", "baseline", "write-test", "sync-test")) fail("unknown command: $cmd\n\n$USAGE")
+    if (cmd == "login") { login(opts["server"]?.firstOrNull()); return }
     if (cmd != "probe" && need("remote").trim('/').isEmpty()) fail("--remote must name a folder, not the account root")
     val saved = SavedAccount.load()
     val server = opts["server"]?.firstOrNull() ?: ask("Server address", saved["server"])
     val user = opts["user"]?.firstOrNull() ?: ask("Login name", saved["user"])
-    val account = Account(server, user, password())
+    val appPassword = password()
+    val account = Account(server, user, appPassword)
     val http = OkHttpClient.Builder().readTimeout(120, TimeUnit.SECONDS).build()
     try {
         val t0 = System.nanoTime()
@@ -84,6 +96,7 @@ fun main(args: Array<String>) {
             println("chunking v2:  ${if (info.chunkingV2) "yes" else "no"}")
             return
         }
+        if (cmd == "cleanup") { cleanup(http, account, info, need("remote").trim('/'), appPassword); return }
         if (cmd == "write-test") { writeTest(http, account, info, need("remote").trim('/')); return }
         if (cmd == "sync-test") { syncTest(http, account, info, need("remote").trim('/'), opts["many"]?.firstOrNull()?.let { it.toIntOrNull() ?: fail("--many needs a number") } ?: 0); return }
         val remoteRoot = need("remote").trim('/')
@@ -138,6 +151,35 @@ fun main(args: Array<String>) {
             println("baseline: wrote ${agreed.size} records to $stateFile")
             println("left out (not yet the same on both sides): ${plan.classification.changes.size - agreed.size}")
         }
+    } catch (e: town.kind.ncsync.engine.DavException) {
+        fail("server said: ${e.message}")
+    } catch (e: java.io.IOException) {
+        fail("couldn't reach the server: ${e.message}")
+    } finally {
+        http.dispatcher.executorService.shutdown()
+        http.connectionPool.evictAll()
+    }
+}
+
+/** Login Flow v2 against a real server. The app password stays in memory and is dropped at the end. */
+private fun login(serverOpt: String?) {
+    val saved = SavedAccount.load()
+    val server = serverOpt ?: ask("Server address", saved["server"])
+    val http = OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).build()
+    try {
+        val flow = LoginFlow(http)
+        val started = flow.start(server)
+        println("Open this page and approve the sign-in (good for 20 minutes):\n  ${started.loginUrl}")
+        runCatching { ProcessBuilder("xdg-open", started.loginUrl).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start() }
+        println("Waiting for the approval...")
+        val ok = flow.await(started)
+        println("approved: ${ok.loginName} @ ${ok.server}")
+        val info = ServerProbe.detect(http, ok.account())
+        println("the new app password works: DAV user ID ${info.userId}, ${info.productName ?: "?"} ${info.version ?: "?"}")
+        SavedAccount.save(server, ok.loginName)
+        println("It wasn't printed or kept. Revoke \"ncsync\" in Settings > Security > Devices & sessions when you're done.")
+    } catch (e: town.kind.ncsync.engine.LoginTimedOut) {
+        fail(e.message!!)
     } catch (e: town.kind.ncsync.engine.DavException) {
         fail("server said: ${e.message}")
     } catch (e: java.io.IOException) {

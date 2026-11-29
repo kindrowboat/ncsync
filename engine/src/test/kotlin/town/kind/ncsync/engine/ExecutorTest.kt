@@ -199,6 +199,13 @@ class ExecutorTest {
         assertEquals(listOf(recent), executor().emptyTrash(keepDays = 0))
     }
 
+    @Test fun eachRunEmptiesTrashOlderThanThirtyDays() {
+        val old = File(trash, "2025-10-01T090000").apply { mkdirs() }
+        val recent = File(trash, "2025-11-20T090000").apply { mkdirs() }
+        sync()
+        assertFalse(old.exists()); assertTrue(recent.exists())
+    }
+
     @Test fun manyTransfersAtOnce() {
         firstSync()
         Thread.sleep(5)

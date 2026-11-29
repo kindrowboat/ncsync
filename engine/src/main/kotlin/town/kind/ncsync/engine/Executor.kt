@@ -46,7 +46,8 @@ data class MassDeletePause(val files: Int, val limit: Int)
  *   `If-Match` on a folder delete; see [Transfers.deleteRemoteFolder]).
  * - **Local deletes move to [localTrash]**, under a folder named for the run's
  *   time, keeping their paths. [localTrash] must be outside the pair root.
- *   [emptyTrash] removes run folders after a number of days.
+ *   At the end of each run, [emptyTrash] removes run folders older than
+ *   [trashKeepDays] days (30 by default, Nextcloud's own default).
  * - **The mass-delete limit**: if the plan would delete more than
  *   [massDeleteLimit] files (counted inside deleted folders too), nothing runs
  *   unless [allowMassDelete] is set. The caller asks the user and runs again.
@@ -62,6 +63,8 @@ class Executor(
     private val clock: () -> Long = System::currentTimeMillis,
     /** How many transfers run at once. The [store] must be safe to use from several threads. */
     private val parallelism: Int = 4,
+    /** Days a local delete stays in [localTrash] before a run empties it. The app's settings choose it. */
+    private val trashKeepDays: Int = 30,
 ) {
     init {
         require(!localTrash.canonicalFile.toPath().startsWith(localRoot.canonicalFile.toPath())) { "the trash folder must be outside the pair root" }
@@ -138,6 +141,8 @@ class Executor(
             attempt(a, TAKEN) { putUploaded(a.path, this.transfers.sendAgain(a.path, file(a.path)), stat.first, stat.second, null) }
         } })
         sequential(after)
+        // A trash that can't be emptied shouldn't fail the sync; the next run tries again.
+        runCatching { emptyTrash(trashKeepDays) }
         return RunReport(done, conflicts, failed)
     }
 

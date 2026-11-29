@@ -81,7 +81,7 @@ Why build it: FolderSync works but is slow, because it rescans everything. The o
 
 ### Stack
 
-Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database), WorkManager, kotlinx.coroutines. Login uses Nextcloud Login Flow v2, so the app gets its own app password; we never type the main password. Unit tests run on the JVM; server tests are run by hand with `ncsync-dev` against a test folder (see `docs/manual-tests.md`). No Docker server.
+Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database), WorkManager, kotlinx.coroutines. Login uses Nextcloud Login Flow v2, so the app gets its own app password; we never type the main password. The app password is kept encrypted with an AES key made in the Android Keystore (not EncryptedSharedPreferences, which is deprecated), and left out of backups, so a restored phone signs in again (Ko-op's choice, session 8). Unit tests run on the JVM; server tests are run by hand with `ncsync-dev` against a test folder (see `docs/manual-tests.md`). No Docker server.
 
 ## Milestones
 
@@ -110,6 +110,7 @@ Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database)
 
 **3. Android shell.** Server address entry and Login Flow v2, folder-pair setup, the all-files permission, manual "sync now" and a sync log screen.
 - *Status 2026-11-28, session 7:* **Login Flow v2** is in the engine (`LoginFlow`: `start`, `poll`, `await`) and unit-tested against a mock server (95 tests pass). The poll token goes only to the server the user typed; a poll endpoint on another host is refused. The User-Agent names the app in the user's "Devices & sessions" list. Not yet tried on May First, and there's no Android module yet (it would follow the probe: minSdk 30, package `town.kind.ncsync`, in this Gradle build).
+- *Status 2026-11-28, session 8:* **Login Flow v2 works on May First** (`ncsync-dev login`: approved in the browser, and the new app password signed in). Each executor run now empties local trash folders older than `trashKeepDays` (30, Ko-op confirmed; the app's settings will set it). `ncsync-dev cleanup` cleared the test runs from `ncsync-test/` and their trash items (8 folders, 18 trash items). Still no Android module.
 
 **4. Triggers.** Idle mode (content trigger + periodic job), then live mode (foreground service, push, observers).
 
