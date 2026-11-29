@@ -1,6 +1,7 @@
 package town.kind.ncsync.data
 
 import android.content.Context
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -11,7 +12,10 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
+import androidx.room.Update
 import androidx.room.Upsert
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 /** One folder pair: a folder on the phone and one on the server, under the signed-in account. */
@@ -22,6 +26,14 @@ data class PairRow(
     val localPath: String,
     /** Path under the user's files on the server, no leading slash. */
     val remotePath: String,
+    /** Pause a run that would delete more than [limitFiles] files (when on). */
+    @ColumnInfo(defaultValue = "1") val limitFilesOn: Boolean = true,
+    @ColumnInfo(defaultValue = "50") val limitFiles: Int = 50,
+    /** Pause a run that would delete more than [limitSharePct] percent of the synced files (when on). */
+    @ColumnInfo(defaultValue = "1") val limitShareOn: Boolean = true,
+    @ColumnInfo(defaultValue = "33") val limitSharePct: Int = 33,
+    /** Days a file deleted on the phone stays in "ncsync trash". */
+    @ColumnInfo(defaultValue = "30") val trashKeepDays: Int = 30,
 )
 
 /** The engine's [town.kind.ncsync.engine.FileRecord], one row per pair and path. */
@@ -60,6 +72,9 @@ data class RunRow(
     val failed: Int,
     /** Set when the mass-delete limit stopped the run: how many files it would have deleted. */
     val pausedDeletes: Int?,
+    /** "mass" or "empty" when a safety check stopped the run (null otherwise), and its message. */
+    @ColumnInfo(defaultValue = "NULL") val pauseKind: String? = null,
+    @ColumnInfo(defaultValue = "NULL") val pauseMessage: String? = null,
     /** Plain lines: the plan's summary, each conflict and failure, or the error that stopped the run. */
     val detail: String,
 )
@@ -70,6 +85,7 @@ interface SyncDao {
     @Query("SELECT * FROM pair WHERE id = :id") fun pair(id: Long): PairRow?
     @Query("SELECT * FROM pair ORDER BY id LIMIT 1") fun firstPair(): PairRow?
     @Insert fun insertPair(p: PairRow): Long
+    @Update fun updatePair(p: PairRow)
     @Query("DELETE FROM pair WHERE id = :id") fun deletePair(id: Long)
 
     @Query("SELECT * FROM record WHERE pairId = :pairId AND path = :path") fun record(pairId: Long, path: String): RecordRow?
@@ -105,9 +121,22 @@ interface SyncDao {
     @Query("DELETE FROM run WHERE pairId = :pairId") fun clearRuns(pairId: Long)
 }
 
+/** Adds the per-pair safety settings and the pause details of a run; existing rows keep their data. */
+val MIGRATION_1_2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE pair ADD COLUMN limitFilesOn INTEGER NOT NULL DEFAULT 1")
+        db.execSQL("ALTER TABLE pair ADD COLUMN limitFiles INTEGER NOT NULL DEFAULT 50")
+        db.execSQL("ALTER TABLE pair ADD COLUMN limitShareOn INTEGER NOT NULL DEFAULT 1")
+        db.execSQL("ALTER TABLE pair ADD COLUMN limitSharePct INTEGER NOT NULL DEFAULT 33")
+        db.execSQL("ALTER TABLE pair ADD COLUMN trashKeepDays INTEGER NOT NULL DEFAULT 30")
+        db.execSQL("ALTER TABLE run ADD COLUMN pauseKind TEXT DEFAULT NULL")
+        db.execSQL("ALTER TABLE run ADD COLUMN pauseMessage TEXT DEFAULT NULL")
+    }
+}
+
 @Database(
     entities = [PairRow::class, RecordRow::class, RemoteIndexRow::class, RemoteEntryRow::class, ChangeRow::class, RunRow::class],
-    version = 1, exportSchema = false,
+    version = 2, exportSchema = false,
 )
 abstract class SyncDb : RoomDatabase() {
     abstract fun dao(): SyncDao
@@ -115,7 +144,7 @@ abstract class SyncDb : RoomDatabase() {
     companion object {
         @Volatile private var instance: SyncDb? = null
         fun get(context: Context): SyncDb = instance ?: synchronized(this) {
-            instance ?: Room.databaseBuilder(context.applicationContext, SyncDb::class.java, "sync.db").build().also { instance = it }
+            instance ?: Room.databaseBuilder(context.applicationContext, SyncDb::class.java, "sync.db").addMigrations(MIGRATION_1_2).build().also { instance = it }
         }
     }
 }

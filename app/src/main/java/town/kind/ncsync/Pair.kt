@@ -18,6 +18,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.HorizontalDivider
@@ -86,10 +89,17 @@ class PairModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun syncNow(allowMassDelete: Boolean = false) { pair.value?.let { p -> viewModelScope.launch(Dispatchers.IO) { SyncWorker.syncNow(app, p.id, allowMassDelete) } } }
+    fun syncNow(allowMassDelete: Boolean = false, allowEmptySide: Boolean = false) {
+        pair.value?.let { p -> viewModelScope.launch(Dispatchers.IO) { SyncWorker.syncNow(app, p.id, allowMassDelete, allowEmptySide) } }
+    }
+
+    /** Saves the pair's safety settings; the next run uses them. */
+    fun saveSettings(update: (PairRow) -> PairRow) {
+        pair.value?.let { p -> viewModelScope.launch(Dispatchers.IO) { dao.updatePair(update(p)) } }
+    }
 
     /** Forgets the pair and its sync records here. No files are touched on either side. */
-    fun forget() { pair.value?.let { p -> Triggers.disarm(app, p.id); LiveService.set(app, false); viewModelScope.launch(Dispatchers.IO) { dao.forgetPair(p.id) } } }
+    fun forget() { pair.value?.let { p -> Triggers.disarm(app, p.id); LiveService.set(app, false); viewModelScope.launch(Dispatchers.IO) { dao.forgetPair(p.id); SyncWorker.baseDir(app, p.id).deleteRecursively() } } }
 }
 
 @Composable
@@ -133,10 +143,24 @@ fun PairSection(model: PairModel = viewModel()) {
         Button(onClick = { model.syncNow() }, enabled = !syncing) { Text(if (syncing) "Syncing…" else "Sync now") }
         OutlinedButton(onClick = { model.forget() }, enabled = !syncing) { Text("Forget pair") }
     }
-    runs.firstOrNull()?.pausedDeletes?.let { n ->
-        Text("The last run stopped before deleting $n files. Check the server's trash and the phone folder, then:", color = MaterialTheme.colorScheme.error)
-        OutlinedButton(onClick = { model.syncNow(allowMassDelete = true) }, enabled = !syncing) { Text("Run it anyway, deleting $n files") }
+    runs.firstOrNull()?.let { r ->
+        when (r.pauseKind) {
+            "mass" -> {
+                Text("The last run stopped: ${r.pauseMessage ?: "it would have deleted many files."} Check the server's trash and the phone folder, then:", color = MaterialTheme.colorScheme.error)
+                OutlinedButton(onClick = { model.syncNow(allowMassDelete = true) }, enabled = !syncing) { Text("Run it anyway, deleting ${r.pausedDeletes ?: "these"} files") }
+            }
+            "empty" -> {
+                Text("The last run stopped: ${r.pauseMessage ?: "a folder is empty or missing."} If it's meant to be that way, then:", color = MaterialTheme.colorScheme.error)
+                OutlinedButton(onClick = { model.syncNow(allowEmptySide = true) }, enabled = !syncing) { Text("Run it anyway") }
+            }
+            // A run from before pauses were stored in full.
+            null -> r.pausedDeletes?.let { n ->
+                Text("The last run stopped before deleting $n files. Check the server's trash and the phone folder, then:", color = MaterialTheme.colorScheme.error)
+                OutlinedButton(onClick = { model.syncNow(allowMassDelete = true) }, enabled = !syncing) { Text("Run it anyway, deleting $n files") }
+            }
+        }
     }
+    SafetySettings(p, model)
 
     Text("Sync log", style = MaterialTheme.typography.titleSmall)
     if (runs.isEmpty()) Text("No runs yet.")
@@ -200,5 +224,43 @@ private fun ChargingSwitch() {
         Text("Android starts it only if ncsync may run unrestricted (battery optimisation off).",
             color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         OutlinedButton(onClick = { askExemption() }) { Text("Allow") }
+    }
+}
+
+/** A positive whole number in [range], or null. */
+private fun parseIn(text: String, range: IntRange): Int? = text.trim().toIntOrNull()?.takeIf { it in range }
+
+@Composable
+private fun SafetySettings(p: PairRow, model: PairModel) {
+    Text("Safety", style = MaterialTheme.typography.titleSmall)
+    NumberSetting("Pause if a sync would delete more than", "files", p.limitFilesOn, p.limitFiles, 1..1_000_000, "Whole number, 1 or more.",
+        { on, n -> model.saveSettings { it.copy(limitFilesOn = on, limitFiles = n) } })
+    NumberSetting("Pause if a sync would delete more than", "% of synced files (once 10 or more would go)", p.limitShareOn, p.limitSharePct, 1..99, "Whole number, 1 to 99.",
+        { on, n -> model.saveSettings { it.copy(limitShareOn = on, limitSharePct = n) } })
+    NumberSetting("Keep deleted phone files in \u201Cncsync trash\u201D for", "days", true, p.trashKeepDays, 1..36500, "Whole number, 1 or more.",
+        { _, n -> model.saveSettings { it.copy(trashKeepDays = n) } }, canTurnOff = false)
+}
+
+@Composable
+private fun NumberSetting(
+    before: String, after: String, on: Boolean, value: Int, range: IntRange, hint: String,
+    save: (Boolean, Int) -> Unit, canTurnOff: Boolean = true,
+) {
+    var text by rememberSaveable(value) { mutableStateOf(value.toString()) }
+    val valid = parseIn(text, range) != null
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (canTurnOff) Switch(checked = on, onCheckedChange = { save(it, parseIn(text, range) ?: value) })
+            Text(before, Modifier.weight(1f, fill = false))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(text, { t ->
+                text = t.filter { it.isDigit() }
+                parseIn(text, range)?.let { n -> save(on, n) }
+            }, singleLine = true, enabled = on, isError = !valid, modifier = Modifier.width(110.dp),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+            Text(after, Modifier.weight(1f))
+        }
+        if (!valid) Text(hint, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
     }
 }
