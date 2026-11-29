@@ -11,6 +11,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Live mode comes back after a reboot if it was switched on. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- "Live while charging" starts the service from the background, which Android
+         allows only once the user has turned off battery optimisation for ncsync. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- No backups: the app password's key stays in this phone's Keystore, so
          a restored or transferred copy of the ciphertext couldn't be read

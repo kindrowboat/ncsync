@@ -5,14 +5,24 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.PowerManager
 import android.content.pm.ServiceInfo
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
 import okhttp3.OkHttpClient
 import town.kind.ncsync.data.SyncDb
 import town.kind.ncsync.engine.ChangeSource
@@ -32,6 +42,13 @@ import java.util.concurrent.TimeUnit
  * It runs while the "Live mode" toggle is on, and also while the app is on
  * screen ([appOpen]), so changes show up at once as you watch. The toggle
  * survives a reboot through [BootReceiver].
+ *
+ * "While charging" ([whileCharging]): Android won't let a charger broadcast
+ * start a foreground service, so [ChargingWorker], a WorkManager job that
+ * waits for the charging constraint, starts it instead. That start from the
+ * background is allowed only when the user has exempted ncsync from battery
+ * optimisation ([isExempt]). The running service hears the unplug itself and
+ * re-arms the job.
  */
 class LiveService : Service() {
     private val work = Executors.newSingleThreadExecutor()
@@ -39,6 +56,15 @@ class LiveService : Service() {
     private var push: PushClient? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private val unplugged = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) { refresh(context) }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        ContextCompat.registerReceiver(this, unplugged, IntentFilter(Intent.ACTION_POWER_DISCONNECTED), ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!wanted(this)) { stopSelf(); return START_NOT_STICKY }
@@ -61,7 +87,11 @@ class LiveService : Service() {
         if (ws == null) { update("This server has no Client Push (notify_push), so changes there arrive every 15 minutes."); return }
         push = PushClient(client, account, ws, object : PushClient.Listener {
             override fun onConnected(firstTime: Boolean) {
-                update(if (isOn(this@LiveService)) "Listening for changes on the server." else "Listening while ncsync is open.")
+                update(when {
+                    isOn(this@LiveService) -> "Listening for changes on the server."
+                    appOpen -> "Listening while ncsync is open."
+                    else -> "Listening while the phone charges."
+                })
                 // Catch up on anything that changed before we were listening.
                 if (firstTime) SyncWorker.syncNow(this@LiveService, pair.id, source = ChangeSource.PUSH)
             }
@@ -75,6 +105,7 @@ class LiveService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(unplugged) }
         push?.close(); push = null
         http?.let { it.dispatcher.executorService.shutdown(); it.connectionPool.evictAll() }
         work.shutdownNow()
@@ -100,13 +131,32 @@ class LiveService : Service() {
         private const val CHANNEL = "live"
         private const val NOTE_ID = 1
         private const val PREFS = "live"
+        private const val CHARGING_WORK = "live-charging"
 
         /** Set by [MainActivity] while it's on screen. */
         @Volatile var appOpen = false
 
         fun isOn(context: Context) = context.getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("on", false)
 
-        private fun wanted(context: Context) = appOpen || isOn(context)
+        fun whileCharging(context: Context) = context.getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("charging", false)
+
+        fun setWhileCharging(context: Context, on: Boolean) {
+            context.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("charging", on).apply()
+            if (!on) WorkManager.getInstance(context).cancelUniqueWork(CHARGING_WORK)
+            refresh(context)
+        }
+
+        /** Whether Android lets ncsync start live mode from the background (battery optimisation off). */
+        fun isExempt(context: Context) =
+            context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
+
+        private fun plugged(context: Context): Boolean {
+            val b = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return false
+            return b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+        }
+
+        private fun wanted(context: Context) =
+            appOpen || isOn(context) || (whileCharging(context) && plugged(context))
 
         fun set(context: Context, on: Boolean) {
             context.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("on", on).apply()
@@ -115,8 +165,24 @@ class LiveService : Service() {
 
         /** Starts or stops the service to match the toggle and [appOpen]. */
         fun refresh(context: Context) {
+            // Not plugged in: wait for the charger. (KEEP: one waiting job is enough.)
+            if (whileCharging(context) && !plugged(context)) {
+                val req = OneTimeWorkRequestBuilder<ChargingWorker>()
+                    .setConstraints(Constraints.Builder().setRequiresCharging(true).build()).build()
+                WorkManager.getInstance(context).enqueueUniqueWork(CHARGING_WORK, ExistingWorkPolicy.KEEP, req)
+            }
             val i = Intent(context, LiveService::class.java)
             if (wanted(context)) ContextCompat.startForegroundService(context, i) else context.stopService(i)
         }
+    }
+}
+
+/** Runs when the phone starts charging, to start live mode if "while charging" is on. */
+class ChargingWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    override fun doWork(): Result {
+        // Refused unless ncsync is exempt from battery optimisation; the app shows that.
+        runCatching { LiveService.refresh(applicationContext) }
+            .onFailure { Log.w("ncsync", "live mode couldn't start on charging: $it") }
+        return Result.success()
     }
 }

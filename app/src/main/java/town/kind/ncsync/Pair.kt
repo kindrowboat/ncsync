@@ -29,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -127,6 +128,7 @@ fun PairSection(model: PairModel = viewModel()) {
     Text("${p.localPath}\n⇄ ${p.remotePath} on the server")
     Text("Syncs when files in the folder change, and every 15 minutes for changes on the server.", style = MaterialTheme.typography.bodySmall)
     LiveSwitch()
+    ChargingSwitch()
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Button(onClick = { model.syncNow() }, enabled = !syncing) { Text(if (syncing) "Syncing…" else "Sync now") }
         OutlinedButton(onClick = { model.forget() }, enabled = !syncing) { Text("Forget pair") }
@@ -173,5 +175,30 @@ private fun LiveSwitch() {
             Text("Hears changes on the server within seconds. Keeps a notification up and uses a little more battery.",
                 style = MaterialTheme.typography.bodySmall)
         }
+    }
+}
+
+@Composable
+private fun ChargingSwitch() {
+    val context = LocalContext.current
+    var on by rememberSaveable { mutableStateOf(LiveService.whileCharging(context)) }
+    var exempt by remember { mutableStateOf(LiveService.isExempt(context)) }
+    LifecycleResumeEffect(Unit) { exempt = LiveService.isExempt(context); onPauseOrDispose {} }
+    fun askExemption() = context.startActivity(
+        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}")))
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Switch(checked = on, onCheckedChange = { want ->
+            LiveService.setWhileCharging(context, want); on = want
+            if (want && !exempt) askExemption()
+        })
+        Column {
+            Text("Live while charging")
+            Text("Turns live mode on by itself when the phone is plugged in.", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    if (on && !exempt) {
+        Text("Android starts it only if ncsync may run unrestricted (battery optimisation off).",
+            color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        OutlinedButton(onClick = { askExemption() }) { Text("Allow") }
     }
 }
