@@ -112,6 +112,7 @@ internal fun syncTest(http0: OkHttpClient, account: Account, info: ServerInfo, r
             val big = ByteArray(1536 * 1024) { (it % 251).toByte() }
             for (n in listOf(1, 4)) {
                 val dir = "many-$n"
+                t.mkdir(dir); t.mkdir("$dir/down")   // a PUT doesn't make missing folders
                 for (i in 1..many) t.upload("$dir/down/f$i.md", File(tmp, "f.md").apply { writeText("server $i") }, ifMatch = null)
                 for (i in 1..many) local("$dir/up/g$i.md", "phone $i")
                 for (i in 1..3) File(root, "$dir/big/b$i.bin").apply { parentFile.mkdirs(); writeBytes(big) }
