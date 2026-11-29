@@ -47,7 +47,9 @@ private const val USAGE = """ncsync-dev: checks of the sync engine against a rea
              a few times (bulk upload, downloads, folder deletes with their ETag). Deletes only
              inside that run folder; the deletes go to the trash bin. Use a test folder only.
 
-  --server, --user  asked for at a prompt when left out. There is no default server.
+  --server, --user  asked for at a prompt when left out. There is no default server; after a
+                    run that signs in, they're kept in ~/.config/ncsync-dev/account and offered
+                    at the next prompt (Enter keeps them). The app password is never kept.
   --remote   a folder in your Nextcloud files, e.g. ncsync-test (required; the account root is refused)
   --state    the records of the last sync. dry-run reads it if given; baseline writes it,
              recording every path that already matches on both sides.
@@ -62,12 +64,15 @@ fun main(args: Array<String>) {
 
     if (cmd !in setOf("probe", "dry-run", "baseline", "write-test", "sync-test")) fail("unknown command: $cmd\n\n$USAGE")
     if (cmd != "probe" && need("remote").trim('/').isEmpty()) fail("--remote must name a folder, not the account root")
-    val account = Account(opts["server"]?.firstOrNull() ?: ask("Server address: "),
-        opts["user"]?.firstOrNull() ?: ask("Login name: "), password())
+    val saved = SavedAccount.load()
+    val server = opts["server"]?.firstOrNull() ?: ask("Server address", saved["server"])
+    val user = opts["user"]?.firstOrNull() ?: ask("Login name", saved["user"])
+    val account = Account(server, user, password())
     val http = OkHttpClient.Builder().readTimeout(120, TimeUnit.SECONDS).build()
     try {
         val t0 = System.nanoTime()
         val info = ServerProbe.detect(http, account)
+        SavedAccount.save(server, user)   // only once the sign-in worked
         if (cmd == "probe") {
             println("server:       ${account.server}")
             println("product:      ${info.productName ?: "?"} ${info.version ?: "?"}")
@@ -143,9 +148,29 @@ fun main(args: Array<String>) {
 
 private fun ms(nanos: Long) = "%.2f s".format(nanos / 1e9)
 
-private fun ask(prompt: String): String {
-    val console = System.console() ?: fail("no terminal to ask in; pass it as an option")
-    return console.readLine(prompt)?.trim()?.ifEmpty { null } ?: fail("nothing entered")
+/** Asks for a value; Enter keeps [default], if there is one. */
+private fun ask(prompt: String, default: String? = null): String {
+    val console = System.console() ?: return default ?: fail("no terminal to ask in; pass it as an option")
+    return console.readLine(if (default != null) "$prompt [$default]: " else "$prompt: ")?.trim()?.ifEmpty { null }
+        ?: default ?: fail("nothing entered")
+}
+
+/**
+ * The server address and login name from the last run that signed in, in
+ * `$XDG_CONFIG_HOME/ncsync-dev/account` (default `~/.config`). Never the app password.
+ */
+private object SavedAccount {
+    private val file = java.io.File(System.getenv("XDG_CONFIG_HOME")?.takeIf { it.isNotEmpty() } ?: (System.getProperty("user.home") + "/.config"), "ncsync-dev/account")
+
+    fun load(): Map<String, String> = runCatching {
+        file.readLines().mapNotNull { l -> l.split('=', limit = 2).takeIf { it.size == 2 }?.let { it[0].trim() to it[1].trim() } }.toMap()
+    }.getOrDefault(emptyMap())
+
+    fun save(server: String, user: String) {
+        if (load() == mapOf("server" to server, "user" to user)) return
+        runCatching { file.parentFile.mkdirs(); file.writeText("server=$server\nuser=$user\n") }
+            .onFailure { System.err.println("(couldn't save the server and login name to $file: ${it.message})") }
+    }
 }
 
 private fun password(): String {

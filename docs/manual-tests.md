@@ -7,7 +7,7 @@ The engine's unit tests run on the JVM with no server (`./gradlew :engine:test`)
 - Use a folder made for testing, such as `ncsync-test/` at the top of your files. Never point the tool at real data.
 - The tool never writes to the server or to the local folder, except `write-test` (step 6) and `sync-test` (step 7), which write only to a new folder on the server. It writes one file, the state file, and only when you run `baseline`.
 - Use an app password (Settings → Security → Devices & sessions), not your main password. The tool asks for it at a hidden prompt, or reads `NCSYNC_APP_PASSWORD` from the shell. It never prints or saves it.
-- No server is assumed. The tool asks for the server address and login name if you don't pass `--server` and `--user`.
+- No server is assumed. The tool asks for the server address and login name if you don't pass `--server` and `--user`. After a run that signs in, it keeps them in `~/.config/ncsync-dev/account` and offers them at the next prompt (Enter keeps them).
 
 ## Build
 
