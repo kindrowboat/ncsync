@@ -30,8 +30,12 @@ class LoginFlow(
         override fun toString() = "LoginFlow.Started(login=$loginUrl)"
     }
 
-    /** What the server gave back once the user approved. */
-    class Approved(val server: String, val loginName: String, internal val appPassword: String) {
+    /**
+     * What the server gave back once the user approved. [appPassword] is public
+     * so the app can encrypt and keep it; nothing else should read it, and
+     * [toString] leaves it out.
+     */
+    class Approved(val server: String, val loginName: String, val appPassword: String) {
         fun account() = Account(server, loginName, appPassword)
         override fun toString() = "LoginFlow.Approved($loginName @ $server)"
     }
