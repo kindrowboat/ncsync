@@ -67,7 +67,13 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 ?: run { log(detail = "Not signed in: sign in again, then sync."); return@withContext Result.failure() }
             if (!Environment.isExternalStorageManager()) { log(detail = "ncsync doesn't have all-files access."); return@withContext Result.failure() }
             val root = File(pair.localPath)
-            if (!root.isDirectory) { log(detail = "The phone folder ${pair.localPath} doesn't exist."); return@withContext Result.failure() }
+            if (!root.isDirectory) {
+                val msg = "The phone folder ${pair.localPath} doesn't exist."
+                log(detail = msg)
+                // Not a pause: there's nothing to "run anyway" until the folder is back (an unmounted card, say).
+                notifyStopped(pairId, "missing", "Sync stopped: the phone folder is missing", "$msg Nothing was done. Put it back, or change the pair in ncsync.")
+                return@withContext Result.failure()
+            }
 
             val info = ServerProbe.detect(http, account)
             val dav = WebDav(http, account, info.userId, pair.remotePath)
@@ -202,30 +208,42 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
      * that isn't paused clears the notification and the memory of it. Tapping it opens the app, where
      * "Run it anyway" is. One notification per pair, updated in place.
      */
+    /** Tells the user a run paused (see [notifyStopped]); a run that isn't paused clears it. */
     private fun notifyPause(pairId: Long, paused: RunPause?) {
-        val nm = applicationContext.getSystemService(NotificationManager::class.java)
+        if (paused == null) { clearStopped(pairId); return }
+        val (kind, title) = when (paused) {
+            is RunPause.MassDelete -> "mass" to "Sync paused: it would delete many files"
+            is RunPause.EmptySide -> "empty" to "Sync paused: the ${if (paused.side == Side.LOCAL) "phone" else "server"} folder is ${if (paused.missing) "missing" else "empty"}"
+        }
+        notifyStopped(pairId, kind, title, paused.message + " Open ncsync to check, or to run it anyway.")
+    }
+
+    /**
+     * Tells the user a background run stopped for [kind] of reason, once: later runs that stop the same way stay
+     * quiet, until a run that isn't stopped clears the notification and the memory of it ([clearStopped]).
+     * Tapping it opens the app. One notification per pair, updated in place.
+     */
+    private fun notifyStopped(pairId: Long, kind: String, title: String, text: String) {
         val prefs = applicationContext.getSharedPreferences(PAUSE_PREFS, Context.MODE_PRIVATE)
         val key = "pair-$pairId"
-        val id = PAUSE_NOTE_BASE + pairId.toInt()
-        if (paused == null) {
-            if (prefs.contains(key)) { nm.cancel(id); prefs.edit().remove(key).apply() }
-            return
-        }
-        val kind = when (paused) { is RunPause.MassDelete -> "mass"; is RunPause.EmptySide -> "empty" }
         if (prefs.getString(key, null) == kind) return
+        val nm = applicationContext.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(PAUSE_CHANNEL, "Paused syncs", NotificationManager.IMPORTANCE_DEFAULT))
         val open = PendingIntent.getActivity(applicationContext, 0, Intent(applicationContext, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val title = when (paused) {
-            is RunPause.MassDelete -> "Sync paused: it would delete many files"
-            is RunPause.EmptySide -> "Sync paused: the ${if (paused.side == Side.LOCAL) "phone" else "server"} folder is ${if (paused.missing) "missing" else "empty"}"
-        }
-        val text = paused.message + " Open ncsync to check, or to run it anyway."
-        // Without the notification permission (Android 13+) this is dropped; the app still shows the pause.
-        nm.notify(id, NotificationCompat.Builder(applicationContext, PAUSE_CHANNEL)
+        // Without the notification permission (Android 13+) this is dropped; the app still shows it.
+        nm.notify(PAUSE_NOTE_BASE + pairId.toInt(), NotificationCompat.Builder(applicationContext, PAUSE_CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
-            .setContentTitle(title).setContentText(paused.message).setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentTitle(title).setContentText(text.substringBefore(". ") + ".").setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(open).setAutoCancel(true).build())
         prefs.edit().putString(key, kind).apply()
+    }
+
+    private fun clearStopped(pairId: Long) {
+        val prefs = applicationContext.getSharedPreferences(PAUSE_PREFS, Context.MODE_PRIVATE)
+        val key = "pair-$pairId"
+        if (!prefs.contains(key)) return
+        applicationContext.getSystemService(NotificationManager::class.java).cancel(PAUSE_NOTE_BASE + pairId.toInt())
+        prefs.edit().remove(key).apply()
     }
 
     companion object {
