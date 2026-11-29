@@ -83,6 +83,7 @@ class SignInModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 withContext(Dispatchers.IO) { store.save(approved.server, approved.loginName, approved.appPassword) }
+                LiveService.restart(getApplication())
                 _state.value = SignInState.SignedIn(approved.loginName, approved.server,
                     listOfNotNull(info.productName, info.version).joinToString(" ").ifEmpty { null })
             } catch (e: town.kind.ncsync.engine.LoginTimedOut) {
@@ -105,6 +106,7 @@ class SignInModel(app: Application) : AndroidViewModel(app) {
         job?.cancel()
         viewModelScope.launch {
             withContext(Dispatchers.IO) { store.clear() }
+            LiveService.restart(getApplication())
             _state.value = SignInState.SignedOut()
         }
     }

@@ -54,6 +54,9 @@ class LiveService : Service() {
     private val work = Executors.newSingleThreadExecutor()
     private var http: OkHttpClient? = null
     private var push: PushClient? = null
+    // The last status shown, so a repeat start (the app opening or closing) doesn't reset it.
+    @Volatile private var status = "Connecting to the server…"
+    @Volatile private var connecting = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -68,8 +71,13 @@ class LiveService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!wanted(this)) { stopSelf(); return START_NOT_STICKY }
-        ServiceCompat.startForeground(this, NOTE_ID, note("Connecting to the server…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        if (push == null) work.execute { connect() }
+        // Not listening and not trying: (re)connect, which also retries after a failed server check.
+        val start = push == null && !connecting
+        if (start) { status = "Connecting to the server…"; connecting = true }
+        // Already listening: the reason may have changed (the app closed, the charger went in).
+        else if (push != null && status.startsWith("Listening")) status = listening()
+        ServiceCompat.startForeground(this, NOTE_ID, note(status), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        if (start) work.execute { try { connect() } finally { connecting = false } }
         return START_STICKY
     }
 
@@ -87,11 +95,8 @@ class LiveService : Service() {
         if (ws == null) { update("This server has no Client Push (notify_push), so changes there arrive every 15 minutes."); return }
         push = PushClient(client, account, ws, object : PushClient.Listener {
             override fun onConnected(firstTime: Boolean) {
-                update(when {
-                    isOn(this@LiveService) -> "Listening for changes on the server."
-                    appOpen -> "Listening while ncsync is open."
-                    else -> "Listening while the phone charges."
-                })
+                Log.d(TAG, "live: connected (first time: $firstTime)")
+                update(listening())
                 // Catch up on anything that changed before we were listening.
                 if (firstTime) SyncWorker.syncNow(this@LiveService, pair.id, source = ChangeSource.PUSH)
             }
@@ -107,11 +112,19 @@ class LiveService : Service() {
     override fun onDestroy() {
         runCatching { unregisterReceiver(unplugged) }
         push?.close(); push = null
-        http?.let { it.dispatcher.executorService.shutdown(); it.connectionPool.evictAll() }
+        // Closing TLS sockets writes to the network, which Android forbids on the main thread.
+        http?.let { h -> Thread { h.dispatcher.executorService.shutdown(); h.connectionPool.evictAll() }.start() }
+        http = null
         work.shutdownNow()
     }
 
-    private fun update(text: String) = getSystemService(NotificationManager::class.java).notify(NOTE_ID, note(text))
+    private fun listening() = when {
+        isOn(this) -> "Listening for changes on the server."
+        appOpen -> "Listening while ncsync is open."
+        else -> "Listening while the phone charges."
+    }
+
+    private fun update(text: String) = also { status = text }.getSystemService(NotificationManager::class.java).notify(NOTE_ID, note(text))
 
     private fun note(text: String): Notification {
         val nm = getSystemService(NotificationManager::class.java)
@@ -141,7 +154,7 @@ class LiveService : Service() {
         fun whileCharging(context: Context) = context.getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("charging", false)
 
         fun setWhileCharging(context: Context, on: Boolean) {
-            context.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("charging", on).apply()
+            context.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("charging", on).commit()
             if (!on) WorkManager.getInstance(context).cancelUniqueWork(CHARGING_WORK)
             refresh(context)
         }
@@ -158,8 +171,14 @@ class LiveService : Service() {
         private fun wanted(context: Context) =
             appOpen || isOn(context) || (whileCharging(context) && plugged(context))
 
+        /** Starts live mode afresh, e.g. after signing in again, so it uses the new app password. */
+        fun restart(context: Context) {
+            context.stopService(Intent(context, LiveService::class.java))
+            refresh(context)
+        }
+
         fun set(context: Context, on: Boolean) {
-            context.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("on", on).apply()
+            context.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("on", on).commit()
             refresh(context)
         }
 
