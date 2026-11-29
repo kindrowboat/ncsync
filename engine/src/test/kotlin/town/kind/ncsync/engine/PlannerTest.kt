@@ -33,6 +33,16 @@ class PlannerTest {
         assertTrue(DryRun.summary(p).endsWith("2 already in sync"), DryRun.summary(p))
     }
 
+    @Test fun summaryAfterARunCountsWhatWasResolved() {
+        // Seen on the phone: a planned merge that became a kept-both copy was counted as a merge.
+        val p = plan(listOf(Fx.lf("a.md")), listOf(Fx.rf("a.md", 2)), listOf(Fx.recf("a.md", 2)))
+        val resolved = listOf(Resolution.Merged("m.md"), Resolution.KeptBoth("k.md", "k (conflicted copy).md", Side.LOCAL), Resolution.Same("s.md"))
+        val s = DryRun.summary(p, resolved)
+        assertTrue("1 merge(s), 1 kept both," in s, s)
+        assertTrue(s.endsWith("2 already in sync"), s)
+        assertTrue("merge(s) to try" in DryRun.summary(p), DryRun.summary(p))
+    }
+
     @Test fun uploadsCarryTheRecordedEtag() {
         val p = plan(listOf(Fx.lf("a.md", size = 20)), listOf(Fx.rf("a.md", 1, etag = "E")), listOf(Fx.recf("a.md", 1, etag = "E")))
         assertEquals(listOf<Action>(Action.Upload("a.md", 20, "E")), p.actions)

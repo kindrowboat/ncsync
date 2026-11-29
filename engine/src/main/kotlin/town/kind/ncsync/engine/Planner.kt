@@ -163,14 +163,22 @@ object DryRun {
         }
     }
 
-    fun summary(plan: Plan): String {
+    /**
+     * One line of counts. With [resolved] (after a run), merges and kept-both copies are counted
+     * from what the executor did, since a planned merge can end as a kept-both copy or as
+     * "same on both sides". Without it (a dry run), they're what the plan will try.
+     */
+    fun summary(plan: Plan, resolved: List<Resolution>? = null): String {
         val a = plan.actions
         val up = a.filterIsInstance<Action.Upload>()
         val down = a.filterIsInstance<Action.Download>()
+        val resolutions = if (resolved == null) "${plan.merges.size} merge(s) to try, ${plan.keepBoths.size} to keep both"
+            else "${resolved.count { it is Resolution.Merged }} merge(s), ${resolved.count { it is Resolution.KeptBoth }} kept both"
+        val same = resolved?.count { it is Resolution.Same } ?: 0
         return "${up.size} upload(s) (${human(up.sumOf { it.size })}), ${down.size} download(s) (${human(down.sumOf { it.size })}), " +
             "${plan.localDeletes.size} delete(s) on phone, ${plan.remoteDeletes.size} on server, " +
-            "${a.count { it is Action.MoveLocal || it is Action.MoveRemote }} move(s), ${plan.merges.size} merge(s), ${plan.keepBoths.size} kept both, ${plan.conflicts.size} conflict(s), " +
-            "${a.count { it is Action.Adopt } + plan.classification.changes.count { it is Change.Unchanged }} already in sync"
+            "${a.count { it is Action.MoveLocal || it is Action.MoveRemote }} move(s), $resolutions, ${plan.conflicts.size} conflict(s), " +
+            "${a.count { it is Action.Adopt } + plan.classification.changes.count { it is Change.Unchanged } + same} already in sync"
     }
 
     private fun label(a: Action) = when (a) {

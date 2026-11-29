@@ -101,7 +101,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             val report = Executor(store, transfers, root, trash, limits, trashKeepDays = pair.trashKeepDays, bases = FileBaseStore(baseDir(applicationContext, pairId)))
                 .run(plan, allowMassDelete, allowEmptySide)
             val lines = buildList {
-                add(DryRun.summary(plan))
+                add(DryRun.summary(plan, report.resolved))
                 report.paused?.let { add("Paused: ${it.message}") }
                 report.resolved.forEach { r ->
                     add(when (r) {
