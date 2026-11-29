@@ -122,25 +122,52 @@ class Transfers(
      */
     fun uploadNew(files: List<Pair<RelPath, File>>): Map<RelPath, Result<TransferResult>> {
         val out = linkedMapOf<RelPath, Result<TransferResult>>()
-        val (small, rest) = files.partition { (_, f) -> bulkUpload && f.length() < bulkFileMax }
-        for (batch in batches(small)) {
-            val free = try { stillFree(batch) } catch (e: DavException) {
-                if (e.status == 401) throw e
-                batch.forEach { out[it.first] = Result.failure(e) }; continue
-            }
-            batch.filter { it.first !in free }.forEach { out[it.first] = Result.failure(PreconditionFailed(it.first)) }
-            val sent = batch.filter { it.first in free }
-            val written = if (sent.isEmpty()) emptyMap() else runCatching { postBulk(sent) }.getOrElse { e ->
-                if (e is DavException && e.status == 401) throw e
-                emptyMap()
-            }
-            for ((rel, f) in sent) out[rel] = written[rel]?.let { Result.success(it) } ?: runCatching { uploadPut(rel, f, null) }
+        val (small, rest) = files.partition { (_, f) -> goesInBulk(f) }
+        for (batch in bulkBatches(small)) {
+            val o = sendBatch(batch)
+            out.putAll(o.results)
+            for ((rel, f) in o.sendAgain) out[rel] = runCatching { sendAgain(rel, f) }
                 .onFailure { if (it is DavException && it.status == 401) throw it }
         }
         for ((rel, f) in rest) out[rel] = runCatching { upload(rel, f, null) }
             .onFailure { if (it is DavException && it.status == 401) throw it }
         return files.associate { it.first to out.getValue(it.first) }
     }
+
+    /*
+     * The parts of [uploadNew], for a caller that runs them in parallel (the
+     * executor): files that don't [goesInBulk] go up one by one with [upload]
+     * and `ifMatch = null`; the rest in [bulkBatches], each sent by [sendBatch],
+     * whose leftovers go by [sendAgain]. A 401 is thrown, not returned.
+     */
+
+    /** Would [f], as a new file, go up through the bulk endpoint? */
+    fun goesInBulk(f: File): Boolean = bulkUpload && f.length() < bulkFileMax
+
+    /** What one bulk batch settled, and the paths still to send by plain `PUT`. */
+    class BatchOutcome(val results: Map<RelPath, Result<TransferResult>>, val sendAgain: List<Pair<RelPath, File>>)
+
+    /** Lists the batch's folders, then sends the paths still free in one bulk request. */
+    fun sendBatch(batch: List<Pair<RelPath, File>>): BatchOutcome {
+        val free = try { stillFree(batch) } catch (e: DavException) {
+            if (e.status == 401) throw e
+            return BatchOutcome(batch.associate { it.first to Result.failure(e) }, emptyList())
+        }
+        val results = linkedMapOf<RelPath, Result<TransferResult>>()
+        batch.filter { it.first !in free }.forEach { results[it.first] = Result.failure(PreconditionFailed(it.first)) }
+        val sent = batch.filter { it.first in free }
+        val written = if (sent.isEmpty()) emptyMap() else runCatching { postBulk(sent) }.getOrElse { e ->
+            if (e is DavException && e.status == 401) throw e
+            emptyMap()
+        }
+        sent.forEach { (rel, _) -> written[rel]?.let { results[rel] = Result.success(it) } }
+        return BatchOutcome(results, sent.filter { it.first !in written })
+    }
+
+    /** A file the bulk reply didn't confirm: plain `PUT` with `If-None-Match: *`. */
+    fun sendAgain(rel: RelPath, source: File): TransferResult = uploadPut(rel, source, null)
+
+    fun bulkBatches(files: List<Pair<RelPath, File>>) = batches(files)
 
     private fun batches(files: List<Pair<RelPath, File>>): List<List<Pair<RelPath, File>>> {
         val out = mutableListOf<MutableList<Pair<RelPath, File>>>()

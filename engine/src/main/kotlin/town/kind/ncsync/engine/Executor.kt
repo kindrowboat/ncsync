@@ -98,9 +98,9 @@ class Executor(
         val trashRun = File(localTrash, TRASH_NAME.format(Instant.ofEpochMilli(clock())))
 
         // The report lists are shared by the parallel transfers.
-        fun attempt(a: Action, body: () -> Unit) {
+        fun attempt(a: Action, onTaken: String = "changed on the server since the plan was made", body: () -> Unit) {
             val outcome: () -> Unit = try { body(); { done += a } }
-            catch (e: PreconditionFailed) { { conflicts += Action.Conflict(a.path, "changed on the server since the plan was made") } }
+            catch (e: PreconditionFailed) { { conflicts += Action.Conflict(a.path, onTaken) } }
             catch (e: ChangedLocally) { { conflicts += Action.Conflict(a.path, e.message!!) } }
             catch (e: DavException) { if (e.status == 401) throw e; { failed += a to (e.message ?: "HTTP ${e.status}") } }
             catch (e: java.io.IOException) { { failed += a to (e.message ?: e.toString()) } }
@@ -109,7 +109,7 @@ class Executor(
 
         // In the plan's order: moves and folders, then transfers, then deletes.
         // The transfers (each its own path, their folders already made) run
-        // [parallelism] at a time; new small files go up together as one of them.
+        // [parallelism] at a time.
         val isTransfer = { a: Action -> a is Action.Upload || a is Action.Download }
         val before = plan.actions.takeWhile { !isTransfer(it) }
         val transfers = plan.actions.drop(before.size).takeWhile(isTransfer)
@@ -120,11 +120,23 @@ class Executor(
             for (a in actions) if (a !is Action.Conflict) attempt(a) { runOne(a, local, remote, trashRun) }
         }
         sequential(before)
+        // New files: large ones are tasks of their own, small ones go in bulk
+        // batches, one task each. Anything a batch leaves for plain PUT goes in a
+        // second round, so no more than [parallelism] requests run at once.
         val newUploads = transfers.filterIsInstance<Action.Upload>().filter { it.ifMatch == null }
+        val (inBulk, alone) = newUploads.partition { this.transfers.goesInBulk(file(it.path)) }
+        val byPath = inBulk.associateBy { it.path }
+        val sendAgain = mutableListOf<Pair<Action.Upload, Pair<Long, Long>>>()
         val tasks: List<() -> Unit> = transfers.filter { it !in newUploads }.map { a ->
             { attempt(a) { if (a is Action.Upload) upload(a) else runOne(a, local, remote, trashRun) } }
-        } + if (newUploads.isEmpty()) emptyList() else listOf({ uploadNew(newUploads, done, conflicts, failed) })
+        } + alone.map { a -> { attempt(a, TAKEN) { uploadAlone(a) } } } +
+            this.transfers.bulkBatches(inBulk.map { it.path to file(it.path) }).map { batch ->
+                { uploadBatch(batch.map { byPath.getValue(it.first) }, done, conflicts, failed, sendAgain) }
+            }
         inParallel(tasks)
+        inParallel(sendAgain.map { (a, stat) -> {
+            attempt(a, TAKEN) { putUploaded(a.path, this.transfers.sendAgain(a.path, file(a.path)), stat.first, stat.second, null) }
+        } })
         sequential(after)
         return RunReport(done, conflicts, failed)
     }
@@ -218,25 +230,41 @@ class Executor(
         putUploaded(a.path, res, mtime, size, knownId)
     }
 
-    private fun uploadNew(
+    /** A new file too big for the bulk endpoint: one upload, `If-None-Match: *`. */
+    private fun uploadAlone(a: Action.Upload) {
+        val f = file(a.path)
+        val (mtime, size) = statFile(a.path, f)
+        putUploaded(a.path, transfers.upload(a.path, f, null), mtime, size, null)
+    }
+
+    /** One bulk batch. Paths the reply didn't confirm go to [sendAgain], with what they looked like. */
+    private fun uploadBatch(
         actions: List<Action.Upload>,
         done: MutableList<Action>, conflicts: MutableList<Action.Conflict>, failed: MutableList<Pair<Action, String>>,
+        sendAgain: MutableList<Pair<Action.Upload, Pair<Long, Long>>>,
     ) {
         val stats = mutableMapOf<RelPath, Pair<Long, Long>>()
         val ready = actions.filter { a ->
             try { stats[a.path] = statFile(a.path, file(a.path)); true }
             catch (e: ChangedLocally) { synchronized(done) { conflicts += Action.Conflict(a.path, e.message!!) }; false }
         }
-        val results = transfers.uploadNew(ready.map { it.path to file(it.path) })
-        synchronized(done) { for (a in ready) results.getValue(a.path).fold(
-            onSuccess = { res -> val (m, s) = stats.getValue(a.path); putUploaded(a.path, res, m, s, null); done += a },
-            onFailure = { e ->
-                when (e) {
-                    is PreconditionFailed -> conflicts += Action.Conflict(a.path, "something new is at this path on the server")
-                    else -> failed += a to (e.message ?: e.toString())
-                }
-            },
-        ) }
+        if (ready.isEmpty()) return
+        val o = transfers.sendBatch(ready.map { it.path to file(it.path) })
+        val again = o.sendAgain.map { it.first }.toSet()
+        synchronized(done) {
+            for (a in ready) {
+                if (a.path in again) { sendAgain += a to stats.getValue(a.path); continue }
+                o.results.getValue(a.path).fold(
+                    onSuccess = { res -> val (m, s) = stats.getValue(a.path); putUploaded(a.path, res, m, s, null); done += a },
+                    onFailure = { e ->
+                        when (e) {
+                            is PreconditionFailed -> conflicts += Action.Conflict(a.path, TAKEN)
+                            else -> failed += a to (e.message ?: e.toString())
+                        }
+                    },
+                )
+            }
+        }
     }
 
     private fun putUploaded(path: RelPath, res: TransferResult, mtime: Long, size: Long, knownId: Long?) {
@@ -290,6 +318,7 @@ class Executor(
     private class ChangedLocally(message: String) : Exception(message)
 
     private companion object {
+        const val TAKEN = "something new is at this path on the server"
         val TRASH_NAME: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HHmmss").withZone(ZoneOffset.UTC)
     }
 }

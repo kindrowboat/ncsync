@@ -221,6 +221,46 @@ class ExecutorTest {
         assertTrue(plan().isEmpty, DryRun.format(plan()))
     }
 
+    /** A WebDav client that counts [method] requests in flight at once. Returns it and a reader for the most seen. */
+    private fun countingDav(method: String): Pair<WebDav, () -> Int> {
+        val inFlight = java.util.concurrent.atomic.AtomicInteger(); val most = java.util.concurrent.atomic.AtomicInteger()
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor { c ->
+            if (c.request().method != method) return@addInterceptor c.proceed(c.request())
+            most.accumulateAndGet(inFlight.incrementAndGet(), ::maxOf)
+            try { Thread.sleep(20); c.proceed(c.request()) } finally { inFlight.decrementAndGet() }
+        }.build()
+        return nc.dav().let { WebDav(http, it.account, it.userId, "pair") } to { most.get() }
+    }
+
+    @Test fun newFilesTooBigForBulkGoUpSeveralAtOnce() {
+        firstSync()
+        for (i in 1..12) local("up/g$i.md", "phone $i")
+        val (dav, most) = countingDav("PUT")
+        val report = Executor(store, Transfers(dav, chunkingV2 = false, bulkUpload = false), root, trash, parallelism = 4).run(plan())
+        assertTrue(report.conflicts.isEmpty() && report.failed.isEmpty(), report.toString())
+        assertTrue(most() in 2..4, "at most ${most()} PUT(s) at once")
+        for (i in 1..12) assertEquals("phone $i", nc.text("up/g$i.md"))
+        assertTrue(plan().isEmpty, DryRun.format(plan()))
+    }
+
+    @Test fun whatABulkBatchLeavesIsSentAgainSeveralAtOnce() {
+        firstSync()
+        for (i in 1..8) local("up/h$i.md", "phone $i")
+        // The bulk request fails, so every file in the batch falls back to PUT.
+        nc.server.dispatcher.let { inner ->
+            nc.server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest) =
+                    if (request.method == "POST") okhttp3.mockwebserver.MockResponse().setResponseCode(500) else inner.dispatch(request)
+            }
+        }
+        val (dav, most) = countingDav("PUT")
+        val report = Executor(store, Transfers(dav, chunkingV2 = false, bulkUpload = true), root, trash, parallelism = 4).run(plan())
+        assertTrue(report.conflicts.isEmpty() && report.failed.isEmpty(), report.toString())
+        assertTrue(most() in 2..4, "at most ${most()} PUT(s) at once")
+        for (i in 1..8) assertEquals("phone $i", nc.text("up/h$i.md"))
+        assertEquals(nc.nodes["up/h3.md"]!!.etag, store.record("up/h3.md")!!.etag)
+    }
+
     @Test fun trashMustBeOutsideThePair() {
         val e = runCatching { Executor(store, Transfers(nc.dav(), chunkingV2 = false), root, File(root, ".trash")) }.exceptionOrNull()
         assertTrue(e is IllegalArgumentException)
