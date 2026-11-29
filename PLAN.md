@@ -1,6 +1,6 @@
 # ncsync: two-way Nextcloud folder sync for Android
 
-*Plan drafted 2026-11-27. Personal / F-Droid app. Works with any Nextcloud server the user names at setup. Ko-op's server, used for the spikes and manual tests, is share.mayfirst.org (hosted by May First, Nextcloud 33.0.9).*
+*Plan drafted 2026-11-27. Personal / F-Droid app. Works with any Nextcloud server the user names at setup. The spikes and manual tests run on May First's Nextcloud (share.mayfirst.org, Nextcloud 33.0.9), where Ko-op has an account. It's run by May First, not self-hosted, so we have no admin access.*
 
 ## Goal
 
@@ -18,7 +18,7 @@ Why build it: FolderSync works but is slow, because it rescans everything. The o
   - no bulk upload or chunked upload v2: plain `PUT`
 - Manual tests run against share.mayfirst.org, in their own top-level folder `ncsync-test/`, away from `Notes` and other real data.
 
-## What we know about Ko-op's server (share.mayfirst.org)
+## What we know about the test server (May First's Nextcloud, share.mayfirst.org)
 
 - **Client Push (`notify_push`) is running and works with an app password** (confirmed in spike 0a). Capabilities: types `files, activities, notifications`, websocket `wss://share.mayfirst.org/push/ws`, plus a `pre_auth` endpoint.
 - Nextcloud 33, so we have chunked upload v2, the bulk upload endpoint, file IDs and folder ETag propagation.
@@ -95,6 +95,7 @@ Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database)
 - *Status 2026-11-28:* `engine/` and `devcli/` built, 52 unit tests pass. First-sync dry run against `ncsync-test/` gave the expected plan. That run found a bug, now fixed: an unchanged root ETag rebuilt the server side from the sync records, which leave out unsynced files. The engine now keeps a separate index of the last full server listing. Second server run (session 4): after edits, a move and a delete on both sides, the plan was right: download the server edit, "move on phone" for the server-side rename (by file ID), upload again a file deleted on the server but edited on the phone, upload the new local file. The ETag-guided walk took 2 requests with nothing changed and 5 after one edit two folders deep, against 3 for a full listing, so it only pays off in larger trees. **Done.**
 
 **2. Transfers.** Chunked upload v2, bulk upload, resumable downloads, If-Match.
+- *Status 2026-11-28:* `Transfers` does resumable downloads (a part file, `Range` with `If-Range`, then an atomic rename), plain `PUT` with `If-Match` or `If-None-Match: *` (a 412 becomes a conflict), and chunked upload v2 that resumes after interruption. It's unit-tested against a fake server only. **Still to do:** bulk upload; running the plan's actions; a hand-run write test in `ncsync-test/`. That test should check whether the final chunked `MOVE` honours `If-Match` (the code checks the destination's ETag first in case it doesn't), and whether `GET` returns `OC-FileId`.
 
 **3. Android shell.** Server address entry and Login Flow v2, folder-pair setup, the all-files permission, manual "sync now" and a sync log screen.
 
