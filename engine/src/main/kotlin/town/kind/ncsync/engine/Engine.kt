@@ -18,7 +18,7 @@ object LocalScanner {
                 return FileVisitResult.CONTINUE
             }
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                if (attrs.isRegularFile)
+                if (attrs.isRegularFile && !Transfers.isPartFile(file.fileName.toString()))
                     out += LocalEntry(rel(root, file), false, attrs.lastModifiedTime().toMillis(), attrs.size())
                 return FileVisitResult.CONTINUE
             }

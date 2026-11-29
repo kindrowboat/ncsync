@@ -46,7 +46,7 @@ class Account(serverUrl: String, val loginName: String, appPassword: String) {
     }
 }
 
-class DavException(val status: Int, message: String) : Exception(message)
+open class DavException(val status: Int, message: String) : Exception(message)
 
 /** What the server offers, found out at sign-in rather than assumed. */
 data class ServerInfo(
@@ -102,9 +102,9 @@ object ServerProbe {
  * come back with paths relative to that root.
  */
 class WebDav(
-    private val http: OkHttpClient,
-    private val account: Account,
-    private val userId: String,
+    internal val http: OkHttpClient,
+    internal val account: Account,
+    internal val userId: String,
     rootPath: String,
 ) {
     private val rootSegments = rootPath.split('/').filter { it.isNotEmpty() }
@@ -223,15 +223,23 @@ class WebDav(
         }
     }
 
-    private fun execute(req: Request): Response {
+    /** Where chunked upload v2 keeps the pieces of one upload: `/remote.php/dav/uploads/<user>/<id>/<name>`. */
+    internal fun uploadUrl(uploadId: String, name: String? = null): HttpUrl = account.server.newBuilder().encodedPath("/").apply {
+        (account.server.pathSegments.filter { it.isNotEmpty() } + listOf("remote.php", "dav", "uploads", userId, uploadId)).forEach { addPathSegment(it) }
+        addPathSegment(name ?: "")
+    }.build()
+
+    internal fun execute(req: Request): Response {
         synchronized(this) { requestCount++ }
         return http.newCall(req).execute()
     }
 
     /** Turns a 207 Multi-Status body into entries relative to the pair root. */
-    internal fun parseMultistatus(input: InputStream): List<RemoteEntry> {
+    internal fun parseMultistatus(input: InputStream): List<RemoteEntry> = parseMultistatus(input, filesSegments + rootSegments)
+
+    /** As above, for any collection: paths come back relative to [prefix]. */
+    internal fun parseMultistatus(input: InputStream, prefix: List<String>): List<RemoteEntry> {
         val doc = secureDocumentBuilder().parse(input)
-        val prefix = filesSegments + rootSegments
         val out = mutableListOf<RemoteEntry>()
         val responses = doc.getElementsByTagNameNS(DAV, "response")
         for (i in 0 until responses.length) {
@@ -267,7 +275,7 @@ class WebDav(
     companion object {
         const val DAV = "DAV:"
         const val OC = "http://owncloud.org/ns"
-        private val XML = "application/xml; charset=utf-8".toMediaType()
+        internal val XML = "application/xml; charset=utf-8".toMediaType()
         internal const val PROPS_ETAG = """<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>"""
         internal const val PROPS_FULL = """<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><d:getetag/><oc:fileid/><d:getlastmodified/><d:getcontentlength/><d:resourcetype/><oc:size/></d:prop></d:propfind>"""
 
