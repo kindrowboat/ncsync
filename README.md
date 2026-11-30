@@ -24,8 +24,8 @@ ncsync is a two-way Nextcloud folder sync for Android. It keeps a folder on your
 1. Install the app and open it.
 2. Enter your server's address and sign in in the browser.
 3. Grant all files access.
-4. Enter the folder on the phone and the folder on the server, and tap **Save pair**. If only the last part of the server folder is missing, ncsync makes it.
-5. Tap **Sync now** for the first run, then turn on live mode if you want changes to arrive within seconds.
+4. Under **On the phone**, choose a folder; then under **On the server**, choose one. Each opens a picker that lists the folders a level at a time (files show greyed out) and can make a new folder with **New folder**. Tap **Use this folder** to pick the one you're in.
+5. Tap **Start syncing**. The first run only adds files, never deletes, and starts on its own; **Sync now** runs one any time. Turn on live mode if you want changes to arrive within seconds.
 
 ## Limits
 
