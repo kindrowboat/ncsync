@@ -268,6 +268,21 @@ class ExecutorTest {
         assertEquals(nc.nodes["up/h3.md"]!!.etag, store.record("up/h3.md")!!.etag)
     }
 
+    @Test fun progressCountsEveryActionOnce() {
+        // Folders, bulk uploads, a download and a same-on-both-sides file: each action counted once, ending at the total.
+        local("a.md", "A"); local("notes/b.md", "B"); for (i in 1..5) local("up/h$i.md", "$i")
+        nc.putFile("c.md", "C"); nc.putFile("sub/d.md", "D")
+        val plan = plan()
+        val ticks = mutableListOf<Pair<Int, Int>>()
+        val report = Executor(store, Transfers(nc.dav(), chunkingV2 = false, bulkUpload = true), root, trash,
+            progress = { finished, total, _ -> ticks += finished to total }).run(plan)
+        assertTrue(report.failed.isEmpty(), report.toString())
+        val total = plan.actions.count { it !is Action.Conflict }
+        assertTrue(ticks.isNotEmpty() && ticks.all { it.second == total }, ticks.toString())
+        assertEquals(ticks.map { it.first }.sorted(), ticks.map { it.first }, "finished only goes up")
+        assertEquals(total, ticks.last().first)
+    }
+
     @Test fun trashMustBeOutsideThePair() {
         val e = runCatching { Executor(store, Transfers(nc.dav(), chunkingV2 = false), root, File(root, ".trash")) }.exceptionOrNull()
         assertTrue(e is IllegalArgumentException)

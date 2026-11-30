@@ -153,6 +153,11 @@ class Executor(
     private val bases: BaseStore? = null,
     /** The zone for the time in a conflict copy's name. */
     private val zone: ZoneId = ZoneId.systemDefault(),
+    /**
+     * Told after each action finishes, done or not: how many of the run's actions have finished, how many
+     * there are, and the path of the one that just finished. Called from the transfer threads, one at a time.
+     */
+    private val progress: ((finished: Int, total: Int, path: RelPath) -> Unit)? = null,
 ) {
     init {
         require(!localTrash.canonicalFile.toPath().startsWith(localRoot.canonicalFile.toPath())) { "the trash folder must be outside the pair root" }
@@ -187,15 +192,20 @@ class Executor(
         val failed = mutableListOf<Pair<Action, String>>()
         val resolved = mutableListOf<Resolution>()
         val trashRun = File(localTrash, TRASH_NAME.format(Instant.ofEpochMilli(clock())))
+        val total = plan.actions.count { it !is Action.Conflict }
+        var finished = 0
+        // Called with [done] locked.
+        fun tick(n: Int, path: RelPath) { finished += n; progress?.invoke(finished, total, path) }
 
-        // The report lists are shared by the parallel transfers.
-        fun attempt(a: Action, onTaken: String = CHANGED, body: () -> Unit) {
+        // The report lists are shared by the parallel transfers. [counted]: false for a second try,
+        // whose action was already counted the first time.
+        fun attempt(a: Action, onTaken: String = CHANGED, counted: Boolean = true, body: () -> Unit) {
             val outcome: () -> Unit = try { body(); { done += a } }
             catch (e: PreconditionFailed) { { conflicts += Action.Conflict(a.path, onTaken) } }
             catch (e: ChangedLocally) { { conflicts += Action.Conflict(a.path, e.message!!) } }
             catch (e: DavException) { if (e.status == 401) throw e; { failed += a to (e.message ?: "HTTP ${e.status}") } }
             catch (e: java.io.IOException) { { failed += a to (e.message ?: e.toString()) } }
-            synchronized(done) { outcome() }
+            synchronized(done) { outcome(); if (counted) tick(1, a.path) }
         }
 
         // In the plan's order: moves and folders, then transfers, then deletes.
@@ -222,11 +232,15 @@ class Executor(
             { attempt(a) { if (a is Action.Upload) upload(a) else runOne(a, local, remote, trashRun, resolved) } }
         } + alone.map { a -> { attempt(a, TAKEN) { uploadAlone(a) } } } +
             this.transfers.bulkBatches(inBulk.map { it.path to file(it.path) }).map { batch ->
-                { uploadBatch(batch.map { byPath.getValue(it.first) }, done, conflicts, failed, sendAgain) }
+                {
+                    val actions = batch.map { byPath.getValue(it.first) }
+                    uploadBatch(actions, done, conflicts, failed, sendAgain)
+                    if (actions.isNotEmpty()) synchronized(done) { tick(actions.size, actions.last().path) }
+                }
             }
         inParallel(tasks)
         inParallel(sendAgain.map { (a, stat) -> {
-            attempt(a, TAKEN) { putUploaded(a.path, this.transfers.sendAgain(a.path, file(a.path)), stat.first, stat.second, null) }
+            attempt(a, TAKEN, counted = false) { putUploaded(a.path, this.transfers.sendAgain(a.path, file(a.path)), stat.first, stat.second, null) }
         } })
         sequential(after)
         // A trash that can't be emptied shouldn't fail the sync; the next run tries again.

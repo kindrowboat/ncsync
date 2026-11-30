@@ -24,6 +24,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -74,6 +75,10 @@ class PairModel(private val app: Application) : AndroidViewModel(app) {
     val syncing: StateFlow<Boolean> = pair.flatMapLatest { p ->
         p?.let { SyncWorker.isRunning(app, it.id).map { infos -> infos.any { i -> !i.state.isFinished } } } ?: flowOf(false)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    /** What a running or waiting sync is doing, or null when none is. */
+    val progress: StateFlow<SyncProgress?> = pair.flatMapLatest { p ->
+        p?.let { SyncWorker.isRunning(app, it.id).map { infos -> SyncProgress.of(infos) } } ?: flowOf(null)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /** Null if the pair was saved; otherwise why not. */
     fun save(localPath: String, remotePath: String, done: (String?) -> Unit) {
@@ -110,6 +115,7 @@ fun PairSection(model: PairModel = viewModel()) {
     val pair by model.pair.collectAsState()
     val runs by model.runs.collectAsState()
     val syncing by model.syncing.collectAsState()
+    val progress by model.progress.collectAsState()
 
     HorizontalDivider()
     Text("Folder pair", style = MaterialTheme.typography.titleMedium)
@@ -148,6 +154,11 @@ fun PairSection(model: PairModel = viewModel()) {
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Button(onClick = { model.syncNow() }, enabled = !syncing) { Text(if (syncing) "Syncing…" else "Sync now") }
         OutlinedButton(onClick = { model.forget() }, enabled = !syncing) { Text("Forget pair") }
+    }
+    progress?.let { pr ->
+        Text(pr.step, style = MaterialTheme.typography.bodySmall)
+        if (pr.total > 0) LinearProgressIndicator(progress = { pr.done.toFloat() / pr.total }, modifier = Modifier.fillMaxWidth())
+        else LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
     }
     runs.firstOrNull()?.let { r ->
         when (r.pauseKind) {
@@ -281,5 +292,21 @@ private fun NumberSetting(
             Text(after, Modifier.weight(1f))
         }
         if (!valid) Text(hint, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+/** A sync's step and its files finished of total, from WorkManager: the running one's progress, or "waiting" if one is only queued. */
+data class SyncProgress(val step: String, val done: Int = 0, val total: Int = 0) {
+    companion object {
+        fun of(infos: List<WorkInfo>): SyncProgress? {
+            infos.firstOrNull { it.state == WorkInfo.State.RUNNING }?.let { i ->
+                val d = i.progress
+                return SyncProgress(d.getString(SyncWorker.PROGRESS_STEP) ?: "Starting",
+                    d.getInt(SyncWorker.PROGRESS_DONE, 0), d.getInt(SyncWorker.PROGRESS_TOTAL, 0))
+            }
+            if (infos.any { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.BLOCKED })
+                return SyncProgress("Waiting to start")
+            return null
+        }
     }
 }

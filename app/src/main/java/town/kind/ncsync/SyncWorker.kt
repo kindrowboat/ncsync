@@ -60,6 +60,15 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 pauseKind = when (paused) { is RunPause.MassDelete -> "mass"; is RunPause.EmptySide -> "empty"; null -> null },
                 pauseMessage = paused?.message, detail = detail))
 
+        var lastShown = 0L
+        /** Shows [step] in the app while this run works; per-file updates come at most four times a second. */
+        fun show(step: String, finished: Int = 0, total: Int = 0, always: Boolean = true) {
+            val now = System.currentTimeMillis()
+            if (!always && now - lastShown < 250 && finished < total) return
+            lastShown = now
+            setProgressAsync(workDataOf(PROGRESS_STEP to step, PROGRESS_DONE to finished, PROGRESS_TOTAL to total))
+        }
+
         val http = OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).build()
         try {
             val pair = dao.pair(pairId) ?: return@withContext Result.failure()
@@ -75,6 +84,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 return@withContext Result.failure()
             }
 
+            show("Checking the server")
             val info = ServerProbe.detect(http, account)
             val dav = WebDav(http, account, info.userId, pair.remotePath)
             if (dav.stat() == null) {
@@ -89,16 +99,22 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             val store = RoomStateStore(dao, pairId)
             val transfers = Transfers(dav, info.chunkingV2, bulkUpload = info.bulkUpload)
             val trash = trashFolder(root, pairId)
+            show("Looking through the phone folder")
+            val localSnap = localSnapshot(LocalScanner.scan(root.toPath()))
+            show("Listing the server folder")
+            val remoteSnap = RemoteLister(dav).snapshot(store).snapshot
+            show("Working out what changed")
             val plan = SyncEngine(store, IgnoreRules.NONE).plan(
-                localSnapshot(LocalScanner.scan(root.toPath())),
-                RemoteLister(dav).snapshot(store).snapshot,
+                localSnap,
+                remoteSnap,
                 runCatching { ChangeSource.valueOf(inputData.getString(KEY_SOURCE) ?: "") }.getOrDefault(ChangeSource.SCAN),
             )
             val limits = DeleteLimits(
                 maxFiles = if (pair.limitFilesOn) pair.limitFiles else null,
                 maxShare = if (pair.limitShareOn) (if (pair.limitSharePct == 33) 1.0 / 3 else pair.limitSharePct / 100.0) else null,
             )
-            val report = Executor(store, transfers, root, trash, limits, trashKeepDays = pair.trashKeepDays, bases = FileBaseStore(baseDir(applicationContext, pairId)))
+            val report = Executor(store, transfers, root, trash, limits, trashKeepDays = pair.trashKeepDays, bases = FileBaseStore(baseDir(applicationContext, pairId)),
+                progress = { finished, total, path -> show("Syncing $finished of $total: ${path.substringAfterLast('/')}", finished, total, always = false) })
                 .run(plan, allowMassDelete, allowEmptySide)
             val lines = buildList {
                 add(DryRun.summary(plan, report.resolved))
@@ -254,6 +270,11 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         private const val CONFLICT_CHANNEL = "conflicts"
         private const val CONFLICT_NOTE_ID = 2
         private const val KEY_ALLOW_EMPTY_SIDE = "allowEmptySide"
+
+        /** A running sync's progress, read by the app from its WorkInfo: a step to show, and files finished of total (0 of 0 before the transfers). */
+        const val PROGRESS_STEP = "step"
+        const val PROGRESS_DONE = "done"
+        const val PROGRESS_TOTAL = "total"
 
         /** Where a pair's base copies for merging live: private, and kept out of backups. */
         fun baseDir(context: Context, pairId: Long) = File(context.noBackupFilesDir, "bases/$pairId")
