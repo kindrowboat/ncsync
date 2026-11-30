@@ -19,6 +19,16 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1"
+        manifestPlaceholders["appLabel"] = "ncsync"
+    }
+
+    // Debug builds install next to a release, with their own data and sign-in,
+    // so trying a change never means uninstalling the real app.
+    buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+            manifestPlaceholders["appLabel"] = "ncsync debug"
+        }
     }
 
     compileOptions {

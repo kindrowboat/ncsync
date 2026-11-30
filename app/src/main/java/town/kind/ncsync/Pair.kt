@@ -123,15 +123,21 @@ fun PairSection(model: PairModel = viewModel()) {
 
     val p = pair
     if (p == null) {
-        var local by rememberSaveable { mutableStateOf("/storage/emulated/0/") }
-        var remote by rememberSaveable { mutableStateOf("") }
+        val phone = remember { PhoneFolders() }
+        val server = remember { ServerFolders(context.applicationContext) }
+        var local by rememberSaveable { mutableStateOf("") }   // full path on the phone
+        var remote by rememberSaveable { mutableStateOf("") }  // path under the user's files on the server
+        var picking by rememberSaveable { mutableStateOf<String?>(null) }  // "phone", "server" or null
         var error by rememberSaveable { mutableStateOf<String?>(null) }
+        FolderChoice("On the phone", local.ifEmpty { null }) { picking = "phone" }
+        FolderChoice("On the server", remote.ifEmpty { null }) { picking = "server" }
         Text("The first sync only adds: a file on one side goes to the other, a file on both that differs is left as a conflict, and nothing is deleted.")
-        OutlinedTextField(local, { local = it }, label = { Text("Folder on the phone") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(remote, { remote = it }, label = { Text("Folder on the server") }, placeholder = { Text("ncsync-test/phone") },
-            singleLine = true, modifier = Modifier.fillMaxWidth())
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        Button(onClick = { model.save(local, remote) { error = it } }) { Text("Save pair") }
+        Button(onClick = { model.save(local, remote) { error = it } }, enabled = local.isNotEmpty() && remote.isNotEmpty()) { Text("Start syncing") }
+        when (picking) {
+            "phone" -> FolderPicker(phone, phone.relative(local), onPick = { local = phone.absolute(it); picking = null; error = null }, onDismiss = { picking = null })
+            "server" -> FolderPicker(server, remote, onPick = { remote = it; picking = null; error = null }, onDismiss = { picking = null })
+        }
         return
     }
 
@@ -165,6 +171,19 @@ fun PairSection(model: PairModel = viewModel()) {
     Text("Sync log", style = MaterialTheme.typography.titleSmall)
     if (runs.isEmpty()) Text("No runs yet.")
     runs.forEach { r -> RunCard(r) }
+}
+
+/** One side of a new pair: where it is (or "Not chosen yet") and a button to choose. */
+@Composable
+private fun FolderChoice(label: String, path: String?, onChoose: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.titleSmall)
+            Text(path ?: "Not chosen yet", style = MaterialTheme.typography.bodyMedium,
+                color = if (path == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
+        }
+        OutlinedButton(onClick = onChoose) { Text(if (path == null) "Choose" else "Change") }
+    }
 }
 
 @Composable

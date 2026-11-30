@@ -19,7 +19,7 @@
          a restored or transferred copy of the ciphertext couldn't be read
          anyway. A new phone signs in again through Login Flow. -->
     <application
-        android:label="ncsync"
+        android:label="${appLabel}"
         android:allowBackup="false"
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules">
