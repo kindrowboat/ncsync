@@ -274,8 +274,10 @@ class ExecutorTest {
         nc.putFile("c.md", "C"); nc.putFile("sub/d.md", "D")
         val plan = plan()
         val ticks = mutableListOf<Pair<Int, Int>>()
+        val batches = mutableListOf<Int>()
         val report = Executor(store, Transfers(nc.dav(), chunkingV2 = false, bulkUpload = true), root, trash,
-            progress = { finished, total, _ -> ticks += finished to total }).run(plan)
+            progress = { finished, total, _ -> ticks += finished to total }, batchStarted = { batches += it }).run(plan)
+        assertEquals(listOf(7), batches, "the seven new phone files went up as one batch, announced once")
         assertTrue(report.failed.isEmpty(), report.toString())
         val total = plan.actions.count { it !is Action.Conflict }
         assertTrue(ticks.isNotEmpty() && ticks.all { it.second == total }, ticks.toString())

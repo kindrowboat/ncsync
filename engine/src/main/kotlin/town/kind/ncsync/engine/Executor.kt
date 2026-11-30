@@ -158,6 +158,8 @@ class Executor(
      * there are, and the path of the one that just finished. Called from the transfer threads, one at a time.
      */
     private val progress: ((finished: Int, total: Int, path: RelPath) -> Unit)? = null,
+    /** Told when a bulk batch of [files] new files starts: none of them is counted in [progress] until it's done. */
+    private val batchStarted: ((files: Int) -> Unit)? = null,
 ) {
     init {
         require(!localTrash.canonicalFile.toPath().startsWith(localRoot.canonicalFile.toPath())) { "the trash folder must be outside the pair root" }
@@ -234,6 +236,7 @@ class Executor(
             this.transfers.bulkBatches(inBulk.map { it.path to file(it.path) }).map { batch ->
                 {
                     val actions = batch.map { byPath.getValue(it.first) }
+                    if (actions.size > 1) synchronized(done) { batchStarted?.invoke(actions.size) }
                     uploadBatch(actions, done, conflicts, failed, sendAgain)
                     if (actions.isNotEmpty()) synchronized(done) { tick(actions.size, actions.last().path) }
                 }

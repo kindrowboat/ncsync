@@ -61,6 +61,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 pauseMessage = paused?.message, detail = detail))
 
         var lastShown = 0L
+        var lastDone = 0; var lastTotal = 0
         /** Shows [step] in the app while this run works; per-file updates come at most four times a second. */
         fun show(step: String, finished: Int = 0, total: Int = 0, always: Boolean = true) {
             val now = System.currentTimeMillis()
@@ -114,7 +115,10 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 maxShare = if (pair.limitShareOn) (if (pair.limitSharePct == 33) 1.0 / 3 else pair.limitSharePct / 100.0) else null,
             )
             val report = Executor(store, transfers, root, trash, limits, trashKeepDays = pair.trashKeepDays, bases = FileBaseStore(baseDir(applicationContext, pairId)),
-                progress = { finished, total, path -> show("Syncing $finished of $total: ${path.substringAfterLast('/')}", finished, total, always = false) })
+                progress = { finished, total, path -> lastDone = finished; lastTotal = total
+                    show("Syncing $finished of $total: ${path.substringAfterLast('/')}", finished, total, always = false) },
+                // A batch is one request: until it's back, say so rather than seem stuck.
+                batchStarted = { n -> show("Sending $n files together", lastDone, lastTotal.takeIf { it > 0 } ?: plan.actions.count { it !is town.kind.ncsync.engine.Action.Conflict }) })
                 .run(plan, allowMassDelete, allowEmptySide)
             val lines = buildList {
                 add(DryRun.summary(plan, report.resolved))
