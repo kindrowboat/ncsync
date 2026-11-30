@@ -1,0 +1,6 @@
+First release.
+
+- Two-way sync of one phone folder with one Nextcloud folder.
+- Syncs when files change on the phone, and on server push in live mode.
+- Text edits on both sides are merged when they touch different lines; otherwise both versions are kept.
+- Deletes go to a trash folder, and runs that would delete a lot pause first.

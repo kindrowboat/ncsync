@@ -1,0 +1,37 @@
+ncsync keeps a folder on your phone and a folder on your Nextcloud server in two-way sync. It syncs when something changes, rather than rescanning everything on a timer, so it suits a folder of small text files (an Obsidian vault, say) as well as larger media.
+
+<b>How it notices changes</b>
+<ul>
+<li>On the phone: Android tells ncsync when files in the folder change.</li>
+<li>On the server: in live mode, ncsync listens to Nextcloud's push notifications, and changes arrive within seconds. Otherwise it checks every 15 minutes, which costs one small request when nothing has changed.</li>
+<li>Live mode runs while the app is open, by a switch, or while the phone is charging.</li>
+</ul>
+
+<b>When both sides change</b>
+<ul>
+<li>If a text file was edited on both sides and the edits touch different lines, the edits are merged.</li>
+<li>Otherwise both versions are kept: the server's keeps the name, and the phone's becomes a "conflicted copy" beside it. Nothing is overwritten silently, and no conflict markers are written into files.</li>
+</ul>
+
+<b>Safety</b>
+<ul>
+<li>When a sync deletes a file on the phone, the file goes to an "ncsync trash" folder, kept for 30 days by default. Deletes on the server go to Nextcloud's trash bin.</li>
+<li>Before each change, ncsync checks that the file is still as it saw it. If it changed in the meantime, it's left alone.</li>
+<li>A run pauses, and asks, if it would delete more than 50 files or a third of the folder (both can be changed), or if either folder is suddenly empty or missing.</li>
+</ul>
+
+<b>What it needs</b>
+<ul>
+<li>A Nextcloud server you can sign in to (Login Flow v2, through your browser; ncsync gets its own app password).</li>
+<li>"All files access", so it can read and write the folder you choose.</li>
+<li>Android 11 or later.</li>
+</ul>
+
+<b>Limits of this first version</b>
+<ul>
+<li>One folder pair.</li>
+<li>No in-app conflict resolver: conflicted copies are listed in a notification and the sync log.</li>
+<li>Tested on one phone (a Pixel 8) against one Nextcloud server.</li>
+</ul>
+
+ncsync is free software under the GPL-3.0-or-later. Most of its code was written by an AI model (Claude), directed and tested by its author.

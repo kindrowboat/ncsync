@@ -1,6 +1,46 @@
 # **Beware: vibe coding ahead**
 
-ncsync is a two-way Nextcloud folder sync for Android. See [PLAN.md](PLAN.md) for the design, the milestones and where things stand.
+Most of ncsync's code was written by an AI model (Claude), directed and tested by its author. It has been used on one phone (a Pixel 8) against one Nextcloud server. Keep a backup of anything you sync with it.
+
+ncsync is a two-way Nextcloud folder sync for Android. It keeps a folder on your phone and a folder on your Nextcloud server in sync, and it syncs when something changes rather than rescanning everything on a timer.
+
+## What it does
+
+- **Notices changes on both sides.** On the phone, Android tells ncsync when files in the folder change. On the server, live mode listens to Nextcloud's push notifications; otherwise ncsync checks every 15 minutes, which is one small request when nothing changed.
+- **Live mode** runs while the app is open, by a switch, or while the phone is charging ("Live while charging"; Android takes about 15 minutes on a charger before it counts).
+- **Merges text edits** made on both sides when they touch different lines. Otherwise **both versions are kept**: the server's keeps the name, and the phone's becomes `name (conflicted copy YYYY-MM-DD HHMMSS).ext` on both sides. A notification says so. Nothing is overwritten silently.
+- **Moves deletes to a trash.** Files a sync deletes on the phone go to `ncsync trash/` in the phone's storage (kept 30 days by default); server deletes go to Nextcloud's trash bin.
+- **Pauses before big deletes**, past 50 files or a third of the folder (both can be changed or turned off), and when either folder is suddenly empty or missing. You can then run it anyway.
+
+## What it needs
+
+- Android 11 or later.
+- A Nextcloud server. You sign in through your browser (Login Flow v2), and ncsync gets its own app password, which you can revoke from Nextcloud's security settings.
+- "All files access", so it can read and write the folder you pick.
+- Optionally, an exemption from battery optimisation, which "Live while charging" asks for.
+
+## Setting it up
+
+1. Install the app and open it.
+2. Enter your server's address and sign in in the browser.
+3. Grant all files access.
+4. Enter the folder on the phone and the folder on the server, and tap **Save pair**. If only the last part of the server folder is missing, ncsync makes it.
+5. Tap **Sync now** for the first run, then turn on live mode if you want changes to arrive within seconds.
+
+## Limits
+
+- One folder pair.
+- No in-app conflict resolver; conflicted copies are listed in the notification and the sync log.
+- Ignore rules exist in the sync engine but aren't in the app yet.
+- The Nextcloud desktop client doesn't download ncsync's conflicted copies, most likely because their names match its own conflict pattern.
+
+## Building
+
+```bash
+./gradlew :engine:test :app:assembleDebug
+```
+
+The sync engine (`engine/`) is plain Kotlin with JVM unit tests; `devcli/` runs it from a desktop against a real server. [PLAN.md](PLAN.md) has the design, the milestones and where things stand.
 
 ## Licence
 
