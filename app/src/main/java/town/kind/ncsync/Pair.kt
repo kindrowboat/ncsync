@@ -121,6 +121,8 @@ fun PairSection(model: PairModel = viewModel()) {
     Text("Folder pair", style = MaterialTheme.typography.titleMedium)
     if (!allFiles) {
         Text("ncsync needs access to all files, so a pair can be any folder on the phone (an Obsidian vault, say).")
+        Text("It lists folders while you choose one, and reads and writes only in the folder you pick and in an \"ncsync trash\" folder at the top of the phone's storage.")
+        Text("On the next screen, turn on \"Allow access to manage all files\", then come back.")
         Button(onClick = {
             context.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${context.packageName}")))
         }) { Text("Allow access to all files") }

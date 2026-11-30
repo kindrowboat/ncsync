@@ -27,7 +27,7 @@ ncsync keeps a folder on your phone and a folder on your Nextcloud server in two
 <li>Android 11 or later.</li>
 </ul>
 
-<b>Limits of this first version</b>
+<b>Limits for now</b>
 <ul>
 <li>One folder pair.</li>
 <li>No in-app conflict resolver: conflicted copies are listed in a notification and the sync log.</li>

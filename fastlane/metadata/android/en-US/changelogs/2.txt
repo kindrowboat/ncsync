@@ -1,0 +1,5 @@
+Folder pickers, and a view of a running sync.
+
+- Choose the phone folder and the server folder by browsing, instead of typing a path. Either picker can make a new folder.
+- While a sync runs, Sync now shows the step it's on and a progress bar.
+- On servers with bulk upload, "Sending N files together" shows while a batch is out.
