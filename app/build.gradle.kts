@@ -26,6 +26,13 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     buildFeatures { compose = true }
+
+    // Leave out AGP's encrypted dependency report (readable only by Google);
+    // IzzyOnDroid and F-Droid ask for this.
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
 }
 
 kotlin {
