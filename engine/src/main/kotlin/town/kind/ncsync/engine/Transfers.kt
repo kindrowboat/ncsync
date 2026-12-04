@@ -20,7 +20,8 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 /** The server's side of a file after a transfer. [fileId] is -1 if the server didn't say. */
-data class TransferResult(val etag: String, val fileId: Long, val size: Long)
+/** [sha256]: of the bytes written, for a download up to [Hashes.MAX_BYTES]; else null. */
+data class TransferResult(val etag: String, val fileId: Long, val size: Long, val sha256: String? = null)
 
 /**
  * The server copy is not the version the plan was made from (HTTP 412 on
@@ -61,7 +62,19 @@ class Transfers(
      * it lets an interrupted download resume. The target's mtime is set from
      * the server's `Last-Modified`.
      */
-    fun download(rel: RelPath, target: File, expectedEtag: String?): TransferResult {
+    fun download(rel: RelPath, target: File, expectedEtag: String?): TransferResult =
+        try { downloadOnce(rel, target, expectedEtag) }
+        catch (e: RangeNotSatisfiable) {
+            // Bug (a): the part was already as long as the file, or longer. It can't be resumed, so start over,
+            // once. A fresh download sends no Range, so this can't happen twice.
+            partFile(target).delete(); etagFile(partFile(target)).delete()
+            downloadOnce(rel, target, null)
+        }
+
+    /** HTTP 416 on a resume: the part reaches past what the server has. */
+    private class RangeNotSatisfiable(rel: RelPath) : DavException(416, "GET /$rel: HTTP 416 on resume")
+
+    private fun downloadOnce(rel: RelPath, target: File, expectedEtag: String?): TransferResult {
         val part = partFile(target)
         val partEtag = etagFile(part)
         val resumeFrom = if (expectedEtag != null && part.exists() && partEtag.exists() &&
@@ -76,6 +89,7 @@ class Transfers(
                 206 -> true
                 200 -> false
                 404 -> throw DavException(404, "$rel is gone from the server")
+                416 -> if (resumeFrom > 0) throw RangeNotSatisfiable(rel) else throw httpError(r, "GET /$rel")
                 else -> throw httpError(r, "GET /$rel")
             }
             val etag = etagOf(r) ?: throw DavException(r.code, "GET /$rel: no ETag in the response")
@@ -88,9 +102,11 @@ class Transfers(
             if (expectedSize != null && part.length() != expectedSize)
                 throw DavException(0, "GET /$rel: got ${part.length()} of $expectedSize bytes; will resume")
             r.header("Last-Modified")?.let(WebDav::parseHttpDate)?.let { part.setLastModified(it) }
+            // Hashed from our own part file, before it takes the name. See [FileRecord.hash] for why.
+            val sha = if (part.length() <= Hashes.MAX_BYTES) Hashes.sha256(part) else null
             Files.move(part.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
             partEtag.delete()
-            return TransferResult(etag, fileIdOf(r), target.length())
+            return TransferResult(etag, fileIdOf(r), target.length(), sha)
         }
     }
 

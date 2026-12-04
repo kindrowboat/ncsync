@@ -134,9 +134,20 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
     }
 }
 
+/**
+ * Cuts a run's detail that is too long to read back: a row over about 2 MB makes every
+ * read of the run list fail (SQLiteBlobTooBigException), so the app crashed on opening.
+ * 100,000 characters is at most 400 KB, and the app shows only the first 12 lines.
+ */
+val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("UPDATE run SET detail = substr(detail, 1, 100000) || char(10) || '… (cut short)' WHERE length(detail) > 100000")
+    }
+}
+
 @Database(
     entities = [PairRow::class, RecordRow::class, RemoteIndexRow::class, RemoteEntryRow::class, ChangeRow::class, RunRow::class],
-    version = 2, exportSchema = false,
+    version = 3, exportSchema = false,
 )
 abstract class SyncDb : RoomDatabase() {
     abstract fun dao(): SyncDao
@@ -144,7 +155,7 @@ abstract class SyncDb : RoomDatabase() {
     companion object {
         @Volatile private var instance: SyncDb? = null
         fun get(context: Context): SyncDb = instance ?: synchronized(this) {
-            instance ?: Room.databaseBuilder(context.applicationContext, SyncDb::class.java, "sync.db").addMigrations(MIGRATION_1_2).build().also { instance = it }
+            instance ?: Room.databaseBuilder(context.applicationContext, SyncDb::class.java, "sync.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { instance = it }
         }
     }
 }

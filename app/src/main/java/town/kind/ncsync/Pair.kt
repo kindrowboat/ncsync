@@ -86,8 +86,10 @@ class PairModel(private val app: Application) : AndroidViewModel(app) {
         val remote = remotePath.trim().trim('/')
         when {
             !local.startsWith("/") -> return done("The phone folder needs a full path, starting with /storage/emulated/0/.")
-            remote.isEmpty() -> return done("Choose a folder on the server; syncing all your files isn't supported.")
+            local == Environment.getExternalStorageDirectory().path.trimEnd('/') ->
+                return done("Choose a folder on the phone; the whole phone storage can't be a pair.")
         }
+        // An empty remote path is the server's root: a pair of all your files.
         viewModelScope.launch(Dispatchers.IO) {
             val err = if (!File(local).isDirectory) "There's no folder at $local." else { val id = dao.insertPair(PairRow(localPath = local, remotePath = remote)); Triggers.arm(app, id); null }
             launch(Dispatchers.Main) { done(err) }
@@ -134,22 +136,22 @@ fun PairSection(model: PairModel = viewModel()) {
         val phone = remember { PhoneFolders() }
         val server = remember { ServerFolders(context.applicationContext) }
         var local by rememberSaveable { mutableStateOf("") }   // full path on the phone
-        var remote by rememberSaveable { mutableStateOf("") }  // path under the user's files on the server
+        var remote by rememberSaveable { mutableStateOf<String?>(null) }  // path under the user's files on the server; "" is all of them; null is not chosen yet
         var picking by rememberSaveable { mutableStateOf<String?>(null) }  // "phone", "server" or null
         var error by rememberSaveable { mutableStateOf<String?>(null) }
         FolderChoice("On the phone", local.ifEmpty { null }) { picking = "phone" }
-        FolderChoice("On the server", remote.ifEmpty { null }) { picking = "server" }
+        FolderChoice("On the server", remote?.let { it.ifEmpty { "All your files" } }) { picking = "server" }
         Text("The first sync only adds: a file on one side goes to the other, a file on both that differs is left as a conflict, and nothing is deleted.")
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        Button(onClick = { model.save(local, remote) { error = it } }, enabled = local.isNotEmpty() && remote.isNotEmpty()) { Text("Start syncing") }
+        Button(onClick = { model.save(local, remote ?: "") { error = it } }, enabled = local.isNotEmpty() && remote != null) { Text("Start syncing") }
         when (picking) {
             "phone" -> FolderPicker(phone, phone.relative(local), onPick = { local = phone.absolute(it); picking = null; error = null }, onDismiss = { picking = null })
-            "server" -> FolderPicker(server, remote, onPick = { remote = it; picking = null; error = null }, onDismiss = { picking = null })
+            "server" -> FolderPicker(server, remote ?: "", onPick = { remote = it; picking = null; error = null }, onDismiss = { picking = null })
         }
         return
     }
 
-    Text("${p.localPath}\n⇄ ${p.remotePath} on the server")
+    Text("${p.localPath}\n⇄ ${p.remotePath.ifEmpty { "all your files" }} on the server")
     Text("Syncs when files in the folder change, and every 15 minutes for changes on the server.", style = MaterialTheme.typography.bodySmall)
     LiveSwitch()
     ChargingSwitch()
@@ -162,7 +164,9 @@ fun PairSection(model: PairModel = viewModel()) {
         if (pr.total > 0) LinearProgressIndicator(progress = { pr.done.toFloat() / pr.total }, modifier = Modifier.fillMaxWidth())
         else LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
     }
-    runs.firstOrNull()?.let { r ->
+    // While a sync runs or waits, the last run's pause is old news: the new run plans again and pauses
+    // again if it must. Seen on the tablet: a stale "would delete 86 files" over a sync going fine.
+    runs.firstOrNull()?.takeIf { !syncing }?.let { r ->
         when (r.pauseKind) {
             "mass" -> {
                 Text("The last run stopped: ${r.pauseMessage ?: "it would have deleted many files."} Check the server's trash and the phone folder, then:", color = MaterialTheme.colorScheme.error)
@@ -208,9 +212,20 @@ private fun RunCard(r: RunRow) {
                 style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(start = 12.dp, top = 8.dp, end = 12.dp))
             Text("${r.done} done, ${r.conflicts} conflict(s), ${r.failed} failed",
                 modifier = Modifier.padding(horizontal = 12.dp))
-            Text(r.detail, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp))
+            // A big run's detail can be thousands of lines (one per merged, conflicted or failed
+            // file). Drawn whole, it froze the screen while a sync was updating its progress.
+            val shown = remember(r.detail) { shortDetail(r.detail) }
+            Text(shown, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp))
         }
     }
+}
+
+/** The first [keep] lines of a run's detail, and how many more there are. The full text stays in the database. */
+internal fun shortDetail(detail: String, keep: Int = 12): String {
+    var end = -1
+    repeat(keep) { end = detail.indexOf('\n', end + 1); if (end < 0) return detail }
+    val more = detail.count { it == '\n' } - keep + 1
+    return detail.substring(0, end) + "\n… and $more more line${if (more == 1) "" else "s"}"
 }
 
 @Composable

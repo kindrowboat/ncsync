@@ -61,6 +61,8 @@ data class PickEntry(val name: String, val isDir: Boolean)
  */
 interface FolderSource {
     val rootLabel: String
+    /** Whether the root itself can be picked: the server's can (a pair of all your files); the phone's can't. */
+    val rootIsPickable: Boolean
     suspend fun list(path: String): List<PickEntry>
     suspend fun mkdir(path: String, name: String)
 }
@@ -70,6 +72,7 @@ private fun join(path: String, name: String) = if (path.isEmpty()) name else "$p
 /** The phone's shared storage, read with plain file calls (ncsync has all-files access). */
 class PhoneFolders(val root: File = Environment.getExternalStorageDirectory()) : FolderSource {
     override val rootLabel = "Phone"
+    override val rootIsPickable = false
     private fun file(path: String) = if (path.isEmpty()) root else File(root, path)
 
     /** The full path the pair stores. */
@@ -94,6 +97,7 @@ class PhoneFolders(val root: File = Environment.getExternalStorageDirectory()) :
 /** The signed-in user's files on the server, read a level at a time (`PROPFIND`, `Depth: 1`). */
 class ServerFolders(private val context: Context) : FolderSource {
     override val rootLabel = "Server"
+    override val rootIsPickable = true
     private var dav: WebDav? = null
 
     private fun dav(): WebDav = dav ?: run {
@@ -126,8 +130,9 @@ private fun badName(name: String): String? = when {
 /**
  * A full-screen folder browser for one side of a pair. Folders can be opened,
  * made and picked; files are shown greyed out, so you can tell where you are.
- * Hidden entries (names starting with ".") are left out. The root itself can't
- * be picked: a pair is a folder inside it.
+ * Hidden entries (names starting with ".") are left out. The root can be picked
+ * only where [FolderSource.rootIsPickable] says so: on the server, a pair can
+ * be all of your files; on the phone, it can't be the whole of shared storage.
  */
 @Composable
 fun FolderPicker(source: FolderSource, start: String, onPick: (String) -> Unit, onDismiss: () -> Unit) {
@@ -189,12 +194,14 @@ fun FolderPicker(source: FolderSource, start: String, onPick: (String) -> Unit, 
                     }
                 }
                 HorizontalDivider()
-                if (path.isEmpty()) Text("Open or make a folder to sync; the whole ${source.rootLabel.lowercase()} can't be a pair.",
+                if (path.isEmpty()) Text(
+                    if (source.rootIsPickable) "Use the whole ${source.rootLabel.lowercase()} to sync all your files, or open a folder to sync part of it."
+                    else "Open or make a folder to sync; the whole ${source.rootLabel.lowercase()} can't be a pair.",
                     style = MaterialTheme.typography.bodySmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = onDismiss) { Text("Cancel") }
                     OutlinedButton(onClick = { naming = true }, enabled = error == null) { Text("New folder") }
-                    Button(onClick = { onPick(path) }, enabled = path.isNotEmpty()) { Text("Use this folder") }
+                    Button(onClick = { onPick(path) }, enabled = path.isNotEmpty() || source.rootIsPickable) { Text("Use this folder") }
                 }
             }
         }

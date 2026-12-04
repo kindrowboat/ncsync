@@ -50,7 +50,11 @@ data class ScanFacts(
     val localRootMissing: Boolean = false, val remoteRootMissing: Boolean = false,
 )
 
-data class Plan(val actions: List<Action>, val classification: Classification, val scan: ScanFacts = ScanFacts()) {
+/** [redated]: records whose phone mtime was corrected before planning, the content being the same ([SyncEngine]). */
+data class Plan(
+    val actions: List<Action>, val classification: Classification, val scan: ScanFacts = ScanFacts(),
+    val redated: List<RelPath> = emptyList(),
+) {
     val conflicts get() = actions.filterIsInstance<Action.Conflict>()
     val merges get() = actions.filterIsInstance<Action.Merge>()
     val keepBoths get() = actions.filterIsInstance<Action.KeepBoth>()

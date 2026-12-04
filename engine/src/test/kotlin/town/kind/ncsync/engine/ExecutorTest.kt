@@ -285,6 +285,40 @@ class ExecutorTest {
         assertEquals(total, ticks.last().first)
     }
 
+    @Test fun aRunStopsWhenTheNetworkGoes() {
+        // Seen on the phone: it dozed partway through, and every later file failed on its own
+        // (29,574 of them), so the run ended as a success with a huge detail and wasn't retried.
+        for (i in 1..20) nc.putFile("dl/f$i.md", "$i")
+        val plan = plan()
+        nc.server.shutdown()
+        val ticks = mutableListOf<Int>()
+        val e = runCatching {
+            Executor(store, Transfers(nc.dav(), chunkingV2 = false), root, trash, parallelism = 1,
+                progress = { finished, _, _ -> ticks += finished }).run(plan)
+        }.exceptionOrNull()
+        assertNotNull(e, "the run should stop, not report every file as failed")
+        assertTrue(e.isNetworkGone(), e.toString())
+        // The one tick is the dl folder, made on the phone before any download.
+        assertEquals(listOf(1), ticks, "no download after the first was tried")
+    }
+
+    @Test fun aStoppedRunEndsBetweenFilesAndKeepsWhatItDid() {
+        // Seen on the tablet: Android timed out a long first sync's job and started it again,
+        // while the old run went on downloading into the folder the new run was planning against.
+        for (i in 1..20) nc.putFile("dl/f$i.md", "$i")
+        val plan = plan()
+        var finished = 0
+        val report = Executor(store, Transfers(nc.dav(), chunkingV2 = false), root, trash, parallelism = 1,
+            progress = { f, _, _ -> finished = f }, stopped = { finished >= 6 }).run(plan)
+        assertTrue(report.stopped)
+        // The dl folder, then five downloads; nothing after the stop.
+        assertEquals(6, report.done.size)
+        assertEquals(5, File(root, "dl").list()!!.size)
+        assertTrue(report.failed.isEmpty())
+        // What was done is recorded, so the next plan has only the rest to do.
+        assertEquals(15, plan().actions.size)
+    }
+
     @Test fun trashMustBeOutsideThePair() {
         val e = runCatching { Executor(store, Transfers(nc.dav(), chunkingV2 = false), root, File(root, ".trash")) }.exceptionOrNull()
         assertTrue(e is IllegalArgumentException)

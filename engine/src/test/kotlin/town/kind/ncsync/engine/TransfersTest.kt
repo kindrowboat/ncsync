@@ -70,7 +70,10 @@ class TransfersTest {
             val range = req.getHeader("Range")?.removePrefix("bytes=")?.removeSuffix("-")?.toInt()
             val ifRange = req.getHeader("If-Range")?.trim('"')
             val base = MockResponse().setHeader("ETag", "\"$etag\"").setHeader("Last-Modified", "Sat, 28 Nov 2026 10:00:00 GMT")
-            if (range != null && (ifRange == null || ifRange == etag))
+            if (range != null && (ifRange == null || ifRange == etag) && range >= bytes.size)
+                // As Nextcloud does: a Range starting at or past the end can't be satisfied.
+                base.setResponseCode(416).setHeader("Content-Range", "bytes */${bytes.size}")
+            else if (range != null && (ifRange == null || ifRange == etag))
                 base.setResponseCode(206).setHeader("Content-Range", "bytes $range-${bytes.size - 1}/${bytes.size}")
                     .setBody(Buffer().write(bytes.copyOfRange(range, bytes.size)))
             else base.setBody(Buffer().write(bytes))
@@ -123,7 +126,7 @@ class TransfersTest {
         val target = File(dir, "notes/ü a.md")
         val res = transfers().download("notes/ü a.md", target, etag)
         assertEquals("hello world", target.readText())
-        assertEquals(TransferResult(etag, -1, 11), res)
+        assertEquals(TransferResult(etag, -1, 11, Hashes.sha256("hello world".toByteArray())), res)
         assertEquals(WebDav.parseHttpDate("Sat, 28 Nov 2026 10:00:00 GMT"), target.lastModified())
         assertFalse(Transfers.partFile(target).exists())
         assertEquals(listOf("notes"), dir.list()!!.toList())
@@ -139,6 +142,28 @@ class TransfersTest {
         assertEquals("0123456789", target.readText())
         assertEquals("bytes=5-", requests.last().getHeader("Range"))
         assertEquals("\"$etag\"", requests.last().getHeader("If-Range"))
+    }
+
+    /** Bug (a), the tablet: a part already as long as the file made every run fail with 416. */
+    @Test fun aPartAlreadyFullLengthStartsOverInsteadOf416() {
+        val etag = put("big.bin", "0123456789".toByteArray())
+        val target = File(dir, "big.bin")
+        Transfers.partFile(target).writeText("0123456789")
+        File(dir, ".big.bin.ncsync-part-etag").writeText(etag)
+        val res = transfers().download("big.bin", target, etag)
+        assertEquals("0123456789", target.readText())
+        assertEquals(etag, res.etag)
+        assertEquals(listOf("bytes=10-", null), requests.map { it.getHeader("Range") })
+        assertFalse(Transfers.partFile(target).exists())
+    }
+
+    @Test fun aPartLongerThanTheFileStartsOverToo() {
+        val etag = put("big.bin", "0123".toByteArray())
+        val target = File(dir, "big.bin")
+        Transfers.partFile(target).writeText("0123456789")
+        File(dir, ".big.bin.ncsync-part-etag").writeText(etag)
+        transfers().download("big.bin", target, etag)
+        assertEquals("0123", target.readText())
     }
 
     @Test fun partFromAnOlderVersionIsThrownAway() {

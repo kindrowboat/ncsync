@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Folder pairs can be anywhere in shared storage (an Obsidian vault, say),
@@ -8,6 +9,8 @@
     <!-- Live mode: a foreground service holds the server's push socket. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Syncs: WorkManager runs them as dataSync foreground workers. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Live mode comes back after a reboot if it was switched on. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -43,6 +46,14 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Holds a Nextcloud push connection so that files changed on the server sync to the phone within seconds." />
         </service>
+
+        <!-- Syncs run as WorkManager foreground workers (SyncWorker), so a long first sync isn't
+             timed out and keeps its network. dataSync, the type meant for this: on Android 15+ it
+             gets 6 hours a day, after which Android stops the run and it carries on later. -->
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
 
         <receiver
             android:name=".BootReceiver"

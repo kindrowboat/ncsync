@@ -33,23 +33,64 @@ object LocalScanner {
 /**
  * Ties the parts together for one folder pair: classify, count changes for
  * the ignore picker, plan. [Executor] runs the plan.
+ *
+ * With [localRoot], a file whose size matches its record but whose mtime doesn't is checked by content before
+ * it counts as edited (see [redate]). [bases] lets records without a [FileRecord.hash] be checked against their
+ * saved base.
  */
 class SyncEngine(
     private val store: StateStore,
     private val ignore: IgnoreRules,
     private val clock: () -> Long = System::currentTimeMillis,
+    private val localRoot: java.io.File? = null,
+    private val bases: BaseStore? = null,
 ) {
     fun plan(
         local: Snapshot<LocalEntry>, remote: Snapshot<RemoteEntry>, source: ChangeSource = ChangeSource.SCAN,
         localRootMissing: Boolean = false, remoteRootMissing: Boolean = false,
     ): Plan {
+        val redated = redate(local)
         val records = store.allRecords()
         val c = Classifier(ignore).classify(local, remote, records)
         noteChanges(c, firstSync = records.isEmpty(), source = source)
         // Count only what the sync considers: a wiped folder that still holds an ignored file is still empty.
         val localKept = local.byPath.values.count { !ignore.isIgnored(it.path, it.isDir) }
         val remoteKept = remote.byPath.values.count { !ignore.isIgnored(it.path, it.isDir) }
-        return Planner.plan(c).copy(scan = ScanFacts(localKept, remoteKept, localRootMissing, remoteRootMissing))
+        return Planner.plan(c).copy(scan = ScanFacts(localKept, remoteKept, localRootMissing, remoteRootMissing), redated = redated)
+    }
+
+    /**
+     * Finding (f): on Android's shared storage, a file renamed over an existing one sometimes takes back the
+     * replaced file's mtime a few seconds later, though the new content stays. The app reads the right mtime
+     * right after the write and records it, so the next scan sees a different mtime and would call the file
+     * edited on the phone (and, if the server changed too, keep both).
+     *
+     * So: a file whose size matches its record but whose mtime doesn't is hashed and compared with the record's
+     * [FileRecord.hash], or failing that with its saved base. If the content is the same, the file wasn't
+     * edited: its record takes the mtime on disk (and its base moves along), so it classifies as unchanged.
+     * Only the date is changed, and only when the content is proven the same. Returns the paths re-dated.
+     */
+    private fun redate(local: Snapshot<LocalEntry>): List<RelPath> {
+        val root = localRoot ?: return emptyList()
+        val out = mutableListOf<RelPath>()
+        for (rec in store.allRecords()) {
+            if (rec.isDir) continue
+            val l = local[rec.path] ?: continue
+            if (l.isDir || l.size != rec.localSize || l.mtime == rec.localMtime || l.size > Hashes.MAX_BYTES) continue
+            val base = if (rec.hash == null) runCatching { bases?.get(rec) }.getOrNull() else null
+            val expected = rec.hash ?: base?.let(Hashes::sha256) ?: continue
+            val f = java.io.File(root, rec.path)
+            val actual = try {
+                if (f.lastModified() != l.mtime || f.length() != l.size) continue
+                Hashes.sha256(f).takeIf { f.lastModified() == l.mtime && f.length() == l.size }
+            } catch (e: java.io.IOException) { null } ?: continue
+            if (actual != expected) continue
+            val now = rec.copy(localMtime = l.mtime, hash = actual)
+            store.put(now)
+            bases?.let { b -> runCatching { (base ?: b.get(rec))?.let { b.put(now, it) } ?: b.remove(rec.path) } }
+            out += rec.path
+        }
+        return out
     }
 
     /**

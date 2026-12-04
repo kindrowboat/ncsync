@@ -26,6 +26,8 @@ data class RunReport(
     val paused: RunPause? = null,
     /** What happened to each path that was changed on both sides (or was a file against a folder). */
     val resolved: List<Resolution> = emptyList(),
+    /** Set when the run was told to stop partway ([Executor]'s `stopped`). What's in [done] was done and recorded; the rest wasn't tried. */
+    val stopped: Boolean = false,
 )
 
 /** How a path that both sides had touched was settled. Nothing is ever lost: see [KeptBoth]. */
@@ -160,6 +162,12 @@ class Executor(
     private val progress: ((finished: Int, total: Int, path: RelPath) -> Unit)? = null,
     /** Told when a bulk batch of [files] new files starts: none of them is counted in [progress] until it's done. */
     private val batchStarted: ((files: Int) -> Unit)? = null,
+    /**
+     * Asked before each action and batch: true ends the run there, with what's done recorded. The app passes
+     * its worker's "stopped": Android can stop a long job (a timeout) and start it again, and the old run's
+     * transfers must not go on filling the folder the new run is planning against.
+     */
+    private val stopped: () -> Boolean = { false },
 ) {
     init {
         require(!localTrash.canonicalFile.toPath().startsWith(localRoot.canonicalFile.toPath())) { "the trash folder must be outside the pair root" }
@@ -201,12 +209,20 @@ class Executor(
 
         // The report lists are shared by the parallel transfers. [counted]: false for a second try,
         // whose action was already counted the first time.
+        // Set by the first error that means the network is gone. Every action after it would
+        // fail the same way, so the run stops there and is tried again later.
+        var lost: java.io.IOException? = null
         fun attempt(a: Action, onTaken: String = CHANGED, counted: Boolean = true, body: () -> Unit) {
+            synchronized(done) { lost }?.let { throw it }
+            if (stopped()) throw RunStopped()
             val outcome: () -> Unit = try { body(); { done += a } }
             catch (e: PreconditionFailed) { { conflicts += Action.Conflict(a.path, onTaken) } }
             catch (e: ChangedLocally) { { conflicts += Action.Conflict(a.path, e.message!!) } }
             catch (e: DavException) { if (e.status == 401) throw e; { failed += a to (e.message ?: "HTTP ${e.status}") } }
-            catch (e: java.io.IOException) { { failed += a to (e.message ?: e.toString()) } }
+            catch (e: java.io.IOException) {
+                if (e.isNetworkGone()) { synchronized(done) { if (lost == null) lost = e }; throw e }
+                { failed += a to (e.message ?: e.toString()) }
+            }
             synchronized(done) { outcome(); if (counted) tick(1, a.path) }
         }
 
@@ -222,7 +238,9 @@ class Executor(
         fun sequential(actions: List<Action>) {
             for (a in actions) if (a !is Action.Conflict) attempt(a, if (a is Action.KeepBoth) TAKEN_OR_CHANGED else CHANGED) { runOne(a, local, remote, trashRun, resolved) }
         }
-        sequential(before)
+        try { sequential(before) } catch (e: RunStopped) {
+            return RunReport(done.toList(), conflicts.toList(), failed.toList(), resolved = resolved.toList(), stopped = true)
+        }
         // New files: large ones are tasks of their own, small ones go in bulk
         // batches, one task each. Anything a batch leaves for plain PUT goes in a
         // second round, so no more than [parallelism] requests run at once.
@@ -235,17 +253,23 @@ class Executor(
         } + alone.map { a -> { attempt(a, TAKEN) { uploadAlone(a) } } } +
             this.transfers.bulkBatches(inBulk.map { it.path to file(it.path) }).map { batch ->
                 {
+                    if (stopped()) throw RunStopped()
                     val actions = batch.map { byPath.getValue(it.first) }
                     if (actions.size > 1) synchronized(done) { batchStarted?.invoke(actions.size) }
                     uploadBatch(actions, done, conflicts, failed, sendAgain)
                     if (actions.isNotEmpty()) synchronized(done) { tick(actions.size, actions.last().path) }
                 }
             }
-        inParallel(tasks)
-        inParallel(sendAgain.map { (a, stat) -> {
-            attempt(a, TAKEN, counted = false) { putUploaded(a.path, this.transfers.sendAgain(a.path, file(a.path)), stat.first, stat.second, null) }
-        } })
-        sequential(after)
+        try {
+            inParallel(tasks)
+            inParallel(sendAgain.map { (a, stat) -> {
+                attempt(a, TAKEN, counted = false) { putUploaded(a.path, this.transfers.sendAgain(a.path, file(a.path)), stat.first, stat.second, null) }
+            } })
+            sequential(after)
+        } catch (e: RunStopped) {
+            // The transfers already under way finished (they block), and each recorded itself.
+            return synchronized(done) { RunReport(done.toList(), conflicts.toList(), failed.toList(), resolved = resolved.toList(), stopped = true) }
+        }
         // A trash that can't be emptied shouldn't fail the sync; the next run tries again.
         runCatching { emptyTrash(trashKeepDays) }
         return RunReport(done, conflicts, failed, resolved = resolved.toList())
@@ -389,7 +413,7 @@ class Executor(
         val target = file(path)
         val res = transfers.download(path, target, expectedEtag)
         val rec = FileRecord(path, false, if (res.fileId >= 0) res.fileId else knownId ?: -1, res.etag,
-            target.lastModified(), target.length(), remoteMtime = target.lastModified())
+            target.lastModified(), target.length(), remoteMtime = target.lastModified(), hash = res.sha256)
         store.put(rec)
         saveBase(rec)
     }
@@ -462,7 +486,8 @@ class Executor(
         val fileId = if (rb.fileId >= 0) rb.fileId else a.remote.fileId
 
         fun synced(): Resolution {
-            val rec = FileRecord(path, false, fileId, rb.etag, a.local.mtime, a.local.size, remoteMtime = a.remote.mtime)
+            val rec = FileRecord(path, false, fileId, rb.etag, a.local.mtime, a.local.size, remoteMtime = a.remote.mtime,
+                hash = Hashes.sha256(localBytes))
             store.put(rec); saveBase(rec, localBytes)
             return Resolution.Same(path)
         }
@@ -485,7 +510,8 @@ class Executor(
                     expectLocal(path, stat)
                     Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
                     val rec = FileRecord(path, false, if (res.fileId >= 0) res.fileId else fileId, res.etag,
-                        target.lastModified(), target.length(), remoteMtime = target.lastModified() / 1000 * 1000)
+                        target.lastModified(), target.length(), remoteMtime = target.lastModified() / 1000 * 1000,
+                        hash = Hashes.sha256(merged))
                     store.put(rec); saveBase(rec, merged)
                     resolved += Resolution.Merged(path)
                 } finally { tmp.delete() }
@@ -636,3 +662,16 @@ class Executor(
         val TRASH_NAME: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HHmmss").withZone(ZoneOffset.UTC)
     }
 }
+
+/** Thrown inside a run when its `stopped` says so; [Executor.run] turns it into a report with `stopped`. */
+private class RunStopped : RuntimeException("the run was stopped")
+
+/**
+ * Whether this error means the network itself is gone (no name lookup, no route,
+ * nothing listening) rather than one file failing. Seen on the phone when it
+ * dozed during a run: every later file failed with UnknownHostException.
+ */
+internal fun Throwable.isNetworkGone(): Boolean =
+    generateSequence(this) { it.cause }.take(5).any {
+        it is java.net.UnknownHostException || it is java.net.ConnectException || it is java.net.NoRouteToHostException
+    }

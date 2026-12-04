@@ -5,12 +5,14 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import androidx.core.app.NotificationCompat
 import android.os.Environment
 import android.util.Log
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
@@ -18,12 +20,15 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import town.kind.ncsync.data.RoomStateStore
 import town.kind.ncsync.data.RunRow
 import town.kind.ncsync.data.SyncDb
 import town.kind.ncsync.engine.ChangeSource
+import town.kind.ncsync.engine.RunQueue
 import town.kind.ncsync.engine.DeleteLimits
 import town.kind.ncsync.engine.DryRun
 import town.kind.ncsync.engine.FileBaseStore
@@ -41,6 +46,7 @@ import town.kind.ncsync.engine.WebDav
 import town.kind.ncsync.engine.localSnapshot
 import java.io.File
 import kotlin.io.OnErrorAction
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -48,8 +54,59 @@ import java.util.concurrent.TimeUnit
  * app is in the background. Every run, failed or not, leaves a [RunRow].
  */
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+    override suspend fun doWork(): Result {
         val pairId = inputData.getLong(KEY_PAIR, -1)
+        // One run per pair, whatever WorkManager believes. Seen on the tablet: Android stopped a long
+        // first sync's job (timeout) and WorkManager started another while the old run's blocking
+        // transfers went on. The old run now stops at its next file ([Executor]'s stopped), and the
+        // lock is held until it really has, so the new one plans against a folder nobody is filling.
+        val lock = locks.getOrPut(pairId) { Mutex() }
+        if (withTimeoutOrNull(LOCK_WAIT_MS) { lock.lock() } == null) {
+            Log.w(TAG, "pair $pairId: the run before this one is still going; trying again later")
+            return Result.retry()
+        }
+        try {
+            if (isStopped) return Result.retry()
+            goForeground("Starting")
+            return sync(pairId)
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    /**
+     * Runs as a foreground service while syncing, with a notification, so Android neither times out a long
+     * first sync (about 10 minutes for a plain job) nor blocks its network as a background app. On Android 15+
+     * a dataSync service gets 6 hours a day: then Android stops the run, which ends cleanly and goes on
+     * later as a plain job, or in the foreground once the day's allowance is back. Android 12+
+     * refuses this to an app started in the background unless it's exempt from battery optimisation: the
+     * run then goes on as a plain job, as before, and stops cleanly if Android stops it.
+     */
+    private var foreground = true
+    private var lastNote = 0L
+    private suspend fun goForeground(text: String) {
+        if (!foreground) return
+        val nm = applicationContext.getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(SYNC_CHANNEL, "Syncing", NotificationManager.IMPORTANCE_LOW))
+        try { setForeground(syncNote(text)) } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            Log.w(TAG, "couldn't run the sync in the foreground, going on as a plain job: $e")
+            foreground = false
+        }
+    }
+
+    /** The "Syncing" notification: [text], and a bar once [total] is known. */
+    private fun syncNote(text: String, finished: Int = 0, total: Int = 0): ForegroundInfo {
+        val open = PendingIntent.getActivity(applicationContext, 0, Intent(applicationContext, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val note = NotificationCompat.Builder(applicationContext, SYNC_CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentTitle("Syncing").setContentText(text).setContentIntent(open)
+            .apply { if (total > 0) setProgress(total, finished, false) }
+            .setOngoing(true).setOnlyAlertOnce(true).setSilent(true).build()
+        return ForegroundInfo(SYNC_NOTE_ID, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+    }
+
+    private suspend fun sync(pairId: Long): Result = withContext(Dispatchers.IO) {
         val allowMassDelete = inputData.getBoolean(KEY_ALLOW_MASS_DELETE, false)
         val allowEmptySide = inputData.getBoolean(KEY_ALLOW_EMPTY_SIDE, false)
         val dao = SyncDb.get(applicationContext).dao()
@@ -58,7 +115,9 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             dao.insertRun(RunRow(pairId = pairId, startedAt = started, finishedAt = System.currentTimeMillis(),
                 done = done, conflicts = conflicts, failed = failed, pausedDeletes = (paused as? RunPause.MassDelete)?.files,
                 pauseKind = when (paused) { is RunPause.MassDelete -> "mass"; is RunPause.EmptySide -> "empty"; null -> null },
-                pauseMessage = paused?.message, detail = detail))
+                // A row over about 2 MB can't be read back (SQLiteBlobTooBigException), and the app
+                // shows only the first lines anyway: a run that failed 29,574 files did that.
+                pauseMessage = paused?.message, detail = shortDetail(detail, keep = DETAIL_LINES)))
 
         var lastShown = 0L
         var lastDone = 0; var lastTotal = 0
@@ -68,6 +127,12 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             if (!always && now - lastShown < 250 && finished < total) return
             lastShown = now
             setProgressAsync(workDataOf(PROGRESS_STEP to step, PROGRESS_DONE to finished, PROGRESS_TOTAL to total))
+            // The notification changes at most once every two seconds.
+            if (foreground && (always || now - lastNote >= 2000)) {
+                lastNote = now
+                val text = if (total > 0) "$finished of $total" else step
+                runCatching { setForegroundAsync(syncNote(text, finished, total)) }
+            }
         }
 
         val http = OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).build()
@@ -88,7 +153,8 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             show("Checking the server")
             val info = ServerProbe.detect(http, account)
             val dav = WebDav(http, account, info.userId, pair.remotePath)
-            if (dav.stat() == null) {
+            // An empty remote path is the server's root, which always exists.
+            if (pair.remotePath.isNotEmpty() && dav.stat() == null) {
                 // Make the pair's server folder if only the last part is missing.
                 val parent = pair.remotePath.substringBeforeLast('/', "")
                 val name = pair.remotePath.substringAfterLast('/')
@@ -105,7 +171,8 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             show("Listing the server folder")
             val remoteSnap = RemoteLister(dav).snapshot(store).snapshot
             show("Working out what changed")
-            val plan = SyncEngine(store, IgnoreRules.NONE).plan(
+            val bases = FileBaseStore(baseDir(applicationContext, pairId))
+            val plan = SyncEngine(store, IgnoreRules.NONE, localRoot = root, bases = bases).plan(
                 localSnap,
                 remoteSnap,
                 runCatching { ChangeSource.valueOf(inputData.getString(KEY_SOURCE) ?: "") }.getOrDefault(ChangeSource.SCAN),
@@ -114,15 +181,18 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 maxFiles = if (pair.limitFilesOn) pair.limitFiles else null,
                 maxShare = if (pair.limitShareOn) (if (pair.limitSharePct == 33) 1.0 / 3 else pair.limitSharePct / 100.0) else null,
             )
-            val report = Executor(store, transfers, root, trash, limits, trashKeepDays = pair.trashKeepDays, bases = FileBaseStore(baseDir(applicationContext, pairId)),
+            val report = Executor(store, transfers, root, trash, limits, trashKeepDays = pair.trashKeepDays, bases = bases,
                 progress = { finished, total, path -> lastDone = finished; lastTotal = total
                     show("Syncing $finished of $total: ${path.substringAfterLast('/')}", finished, total, always = false) },
                 // A batch is one request: until it's back, say so rather than seem stuck.
-                batchStarted = { n -> show("Sending $n files together", lastDone, lastTotal.takeIf { it > 0 } ?: plan.actions.count { it !is town.kind.ncsync.engine.Action.Conflict }) })
+                batchStarted = { n -> show("Sending $n files together", lastDone, lastTotal.takeIf { it > 0 } ?: plan.actions.count { it !is town.kind.ncsync.engine.Action.Conflict }) },
+                stopped = { isStopped })
                 .run(plan, allowMassDelete, allowEmptySide)
             val lines = buildList {
                 add(DryRun.summary(plan, report.resolved))
                 report.paused?.let { add("Paused: ${it.message}") }
+                plan.redated.forEach { add("date fixed, content the same: $it") }
+                if (report.stopped) add("Stopped by Android after $lastDone of $lastTotal; what's done is kept, and the next run does the rest.")
                 report.resolved.forEach { r ->
                     add(when (r) {
                         is Resolution.Merged -> "merged ${r.path}"
@@ -136,12 +206,15 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             log(report.done.size, report.conflicts.size, report.failed.size, report.paused, lines.joinToString("\n"))
             notifyConflicts(report.resolved.filterIsInstance<Resolution.KeptBoth>())
             notifyPause(pairId, report.paused)
-            Result.success()
+            // WorkManager starts a stopped job again itself; retry says the same if it asks.
+            if (report.stopped) Result.retry() else Result.success()
         } catch (e: java.io.IOException) {
             // Seen on the phone: a job runs while Android still blocks the app's network
-            // (UnknownHostException). Nothing was done, so WorkManager tries again with backoff.
+            // (UnknownHostException), or the network goes partway through a run, which the
+            // Executor then stops. What finished is recorded, so WorkManager tries again with backoff.
             Log.w(TAG, "sync couldn't reach the server, will retry: $e")
-            log(detail = "Couldn't reach the server (${e.javaClass.simpleName}); trying again shortly.")
+            val got = if (lastDone > 0) " after $lastDone of $lastTotal" else ""
+            log(detail = "Couldn't reach the server$got (${e.javaClass.simpleName}); trying again shortly.")
             if (runAttemptCount < 5) Result.retry() else Result.failure()
         } catch (e: Exception) {
             Log.w(TAG, "sync failed: $e")
@@ -267,6 +340,8 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
     }
 
     companion object {
+        /** How much of a run's detail is stored: the app shows 12 lines, the rest is for reading the database. */
+        const val DETAIL_LINES = 200
         private const val PAUSE_CHANNEL = "paused"
         private const val PAUSE_PREFS = "pause_notes"
         private const val PAUSE_NOTE_BASE = 1000
@@ -274,6 +349,13 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         private const val CONFLICT_CHANNEL = "conflicts"
         private const val CONFLICT_NOTE_ID = 2
         private const val KEY_ALLOW_EMPTY_SIDE = "allowEmptySide"
+        private const val SYNC_CHANNEL = "syncing"
+        private const val SYNC_NOTE_ID = 3
+
+        /** One lock per pair, for this process: see [doWork]. */
+        private val locks = ConcurrentHashMap<Long, Mutex>()
+        /** How long a run waits for the one before it to stop (it stops at its next file) before trying again later. */
+        private const val LOCK_WAIT_MS = 5 * 60_000L
 
         /** A running sync's progress, read by the app from its WorkInfo: a step to show, and files finished of total (0 of 0 before the transfers). */
         const val PROGRESS_STEP = "step"
@@ -289,20 +371,27 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         private const val KEY_SOURCE = "source"
 
         /**
-         * Queues a sync of [pairId]. One pair never has two syncs at once:
+         * Queues a sync of [pairId], by [RunQueue]'s rule. One pair never has two syncs at once:
          * - one already waiting will see this change too, so nothing is added;
-         * - one already running may have scanned before this change, so a new
-         *   one is queued to run after it;
+         * - one already running may have scanned before this change, so one run is queued after it
+         *   (only one: bug (b));
          * - otherwise a new one starts.
          * A "run it anyway" ([allowMassDelete] or [allowEmptySide]) always gets its own run.
-         * Blocks briefly to read WorkManager's state: call it off the main thread.
+         * Blocks briefly to read WorkManager's state: call it off the main thread. Synchronized, so two
+         * triggers at once can't both see no waiting run.
          */
+        @Synchronized
         fun syncNow(context: Context, pairId: Long, allowMassDelete: Boolean = false, allowEmptySide: Boolean = false, source: ChangeSource = ChangeSource.SCAN) {
             val wm = WorkManager.getInstance(context)
             val name = "sync-$pairId"
             val states = runCatching { wm.getWorkInfosForUniqueWork(name).get().map { it.state } }.getOrDefault(emptyList())
-            if (!allowMassDelete && !allowEmptySide && WorkInfo.State.ENQUEUED in states && WorkInfo.State.RUNNING !in states) return
-            val policy = if (WorkInfo.State.RUNNING in states) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.REPLACE
+            // A run queued behind a running one is BLOCKED until that one ends.
+            val waiting = WorkInfo.State.ENQUEUED in states || WorkInfo.State.BLOCKED in states
+            val policy = when (RunQueue.decide(WorkInfo.State.RUNNING in states, waiting, allowMassDelete || allowEmptySide)) {
+                RunQueue.Decision.NOTHING -> return
+                RunQueue.Decision.AFTER_RUNNING -> ExistingWorkPolicy.APPEND_OR_REPLACE
+                RunQueue.Decision.START -> ExistingWorkPolicy.REPLACE
+            }
             val req = OneTimeWorkRequestBuilder<SyncWorker>()
                 .setInputData(workDataOf(KEY_PAIR to pairId, KEY_ALLOW_MASS_DELETE to allowMassDelete, KEY_ALLOW_EMPTY_SIDE to allowEmptySide, KEY_SOURCE to source.name))
                 .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED))
