@@ -40,7 +40,7 @@ ncsync is a two-way Nextcloud folder sync for Android. It keeps a folder on your
 ./gradlew :engine:test :app:assembleDebug
 ```
 
-The sync engine (`engine/`) is plain Kotlin with JVM unit tests; `devcli/` runs it from a desktop against a real server. [PLAN.md](PLAN.md) has the design, the milestones and where things stand.
+The sync engine (`engine/`) is plain Kotlin with JVM unit tests; `devcli/` runs it from a desktop against a real server. [PLAN.md](PLAN.md) has the design, the milestones and where things stand; [HISTORY.md](HISTORY.md) has the session-by-session record.
 
 ## Licence
 
