@@ -5,6 +5,7 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import java.io.File
 import java.nio.file.Files
@@ -25,6 +26,8 @@ class TransfersTest {
     private val files = mutableMapOf<String, Pair<ByteArray, String>>()   // rel -> (content, etag)
     private val uploads = mutableMapOf<String, MutableMap<String, ByteArray>>()  // upload id -> chunk -> bytes
     private var nextEtag = 1
+    /** How many more GETs of a file to cut off halfway through the body, as the server did in finding (d). */
+    private var cutGets = 0
     private lateinit var dir: File
 
     private val filesBase = "/cloud/remote.php/dav/files/user-7/pair/"
@@ -39,7 +42,9 @@ class TransfersTest {
                 val path = java.net.URLDecoder.decode(request.requestUrl!!.encodedPath, "UTF-8")
                 return when {
                     path.startsWith(uploadsBase) -> upload(request, path.removePrefix(uploadsBase).trimEnd('/'))
-                    path.startsWith(filesBase) -> file(request, path.removePrefix(filesBase).trimEnd('/'))
+                    path.startsWith(filesBase) -> file(request, path.removePrefix(filesBase).trimEnd('/')).apply {
+                        if (request.method == "GET" && cutGets > 0) { cutGets--; setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY) }
+                    }
                     else -> MockResponse().setResponseCode(404)
                 }
             }
@@ -164,6 +169,32 @@ class TransfersTest {
         File(dir, ".big.bin.ncsync-part-etag").writeText(etag)
         transfers().download("big.bin", target, etag)
         assertEquals("0123", target.readText())
+    }
+
+    /** Finding (d): a big download cut off mid-stream resumed only on the next run. Now it resumes at once. */
+    @Test fun aDownloadCutOffMidStreamResumesInTheSameRun() {
+        val etag = put("big.bin", "0123456789".toByteArray())
+        val target = File(dir, "big.bin")
+        cutGets = 1
+        val res = transfers().download("big.bin", target, etag)
+        assertEquals("0123456789", target.readText())
+        assertEquals(TransferResult(etag, -1, 10, Hashes.sha256("0123456789".toByteArray())), res)
+        assertEquals(listOf(null, "bytes=5-"), requests.map { it.getHeader("Range") })
+        assertEquals("\"$etag\"", requests.last().getHeader("If-Range"))
+        assertFalse(Transfers.partFile(target).exists())
+    }
+
+    @Test fun cutOffTwiceFailsAndKeepsThePartForTheNextRun() {
+        val etag = put("big.bin", "0123456789".toByteArray())
+        val target = File(dir, "big.bin")
+        cutGets = 2
+        assertFailsWith<DavException> { transfers().download("big.bin", target, etag) }
+        assertEquals(2, requests.size)
+        assertFalse(target.exists())
+        assertTrue(Transfers.partFile(target).length() in 5..9)
+        // The next run picks it up from the part.
+        transfers().download("big.bin", target, etag)
+        assertEquals("0123456789", target.readText())
     }
 
     @Test fun partFromAnOlderVersionIsThrownAway() {

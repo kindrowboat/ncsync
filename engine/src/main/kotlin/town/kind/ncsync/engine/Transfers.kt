@@ -63,16 +63,36 @@ class Transfers(
      * the server's `Last-Modified`.
      */
     fun download(rel: RelPath, target: File, expectedEtag: String?): TransferResult =
-        try { downloadOnce(rel, target, expectedEtag) }
+        try { downloadResuming(rel, target, expectedEtag) }
         catch (e: RangeNotSatisfiable) {
             // Bug (a): the part was already as long as the file, or longer. It can't be resumed, so start over,
             // once. A fresh download sends no Range, so this can't happen twice.
             partFile(target).delete(); etagFile(partFile(target)).delete()
-            downloadOnce(rel, target, null)
+            downloadResuming(rel, target, null)
+        }
+
+    /**
+     * Finding (d): during busy syncs the server cut off large downloads mid-stream, and they were
+     * resumed only on the next run. So a download that ends early resumes once, right away, from the
+     * part and with the ETag its bytes came from (`If-Range` keeps them one version). If that ends
+     * early too, it fails, and the part is left for the next run.
+     */
+    private fun downloadResuming(rel: RelPath, target: File, expectedEtag: String?): TransferResult =
+        try { downloadOnce(rel, target, expectedEtag) }
+        catch (e: EndedEarly) {
+            val partEtag = etagFile(partFile(target)).takeIf { it.exists() }?.readText() ?: throw e
+            downloadOnce(rel, target, partEtag)
         }
 
     /** HTTP 416 on a resume: the part reaches past what the server has. */
     private class RangeNotSatisfiable(rel: RelPath) : DavException(416, "GET /$rel: HTTP 416 on resume")
+
+    /** The body ended before all of the file came; what did come is in the part file. */
+    private class EndedEarly(message: String) : DavException(0, message)
+
+    /** OkHttp's words when the connection closes before the body is all there. */
+    private fun java.io.IOException.endedEarly() =
+        this is java.io.EOFException || (this is java.net.ProtocolException && message?.contains("unexpected end of stream") == true)
 
     private fun downloadOnce(rel: RelPath, target: File, expectedEtag: String?): TransferResult {
         val part = partFile(target)
@@ -96,11 +116,15 @@ class Transfers(
             target.parentFile?.mkdirs()
             if (!append) { part.delete() }
             partEtag.writeText(etag)
-            FileOutputStream(part, append).use { out -> r.body!!.byteStream().copyTo(out) }
+            try { FileOutputStream(part, append).use { out -> r.body!!.byteStream().copyTo(out) } }
+            catch (e: java.io.IOException) {
+                if (!e.endedEarly()) throw e
+                throw EndedEarly("GET /$rel: the server's reply ended early at ${part.length()} bytes (${e.message}); will resume")
+            }
             val expectedSize = if (append) r.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull()
             else r.body!!.contentLength().takeIf { it >= 0 }
             if (expectedSize != null && part.length() != expectedSize)
-                throw DavException(0, "GET /$rel: got ${part.length()} of $expectedSize bytes; will resume")
+                throw EndedEarly("GET /$rel: got ${part.length()} of $expectedSize bytes; will resume")
             r.header("Last-Modified")?.let(WebDav::parseHttpDate)?.let { part.setLastModified(it) }
             // Hashed from our own part file, before it takes the name. See [FileRecord.hash] for why.
             val sha = if (part.length() <= Hashes.MAX_BYTES) Hashes.sha256(part) else null
