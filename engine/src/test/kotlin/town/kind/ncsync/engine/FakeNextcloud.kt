@@ -27,6 +27,8 @@ class FakeNextcloud : AutoCloseable {
     val nodes = TreeMap<String, Node>()
     val trash = mutableListOf<String>()
     private var next = 100L
+    /** Paths whose next GET is cut off halfway through the body, as the server did in finding (d). */
+    val cutOnce = mutableSetOf<String>()
 
     val filesBase = "/cloud/remote.php/dav/files/user-7/pair/"
     private val bulkPath = "/cloud/remote.php/dav/bulk"
@@ -101,7 +103,13 @@ class FakeNextcloud : AutoCloseable {
             }
             "GET" -> {
                 if (node == null || node.isDir) return MockResponse().setResponseCode(404)
-                MockResponse().setHeader("ETag", "\"${node.etag}\"").setBody(Buffer().write(node.bytes))
+                val r = MockResponse().setHeader("ETag", "\"${node.etag}\"")
+                if (cutOnce.remove(rel)) r.setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+                val from = req.getHeader("Range")?.removePrefix("bytes=")?.removeSuffix("-")?.toInt()
+                if (from != null && req.getHeader("If-Range")?.trim('"') == node.etag && from < node.bytes.size)
+                    r.setResponseCode(206).setHeader("Content-Range", "bytes $from-${node.bytes.size - 1}/${node.bytes.size}")
+                        .setBody(Buffer().write(node.bytes.copyOfRange(from, node.bytes.size)))
+                else r.setBody(Buffer().write(node.bytes))
             }
             "PUT" -> {
                 if (preconditionFails(req, node)) return MockResponse().setResponseCode(412)

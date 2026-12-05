@@ -201,6 +201,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                     })
                 }
                 report.conflicts.forEach { add("Conflict: ${it.path}: ${it.reason}") }
+                report.resumed.forEach { (path, at) -> add("resumed after the server cut it off at ${"%,d".format(at)} bytes: $path") }
                 report.failed.forEach { (a, e) -> add("Failed: ${a.path}: $e") }
             }
             log(report.done.size, report.conflicts.size, report.failed.size, report.paused, lines.joinToString("\n"))

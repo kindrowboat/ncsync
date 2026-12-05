@@ -21,7 +21,8 @@ import java.security.MessageDigest
 
 /** The server's side of a file after a transfer. [fileId] is -1 if the server didn't say. */
 /** [sha256]: of the bytes written, for a download up to [Hashes.MAX_BYTES]; else null. */
-data class TransferResult(val etag: String, val fileId: Long, val size: Long, val sha256: String? = null)
+/** [resumedAt]: for a download that ended early and was resumed in the same call, how many bytes had come. */
+data class TransferResult(val etag: String, val fileId: Long, val size: Long, val sha256: String? = null, val resumedAt: Long? = null)
 
 /**
  * The server copy is not the version the plan was made from (HTTP 412 on
@@ -80,8 +81,10 @@ class Transfers(
     private fun downloadResuming(rel: RelPath, target: File, expectedEtag: String?): TransferResult =
         try { downloadOnce(rel, target, expectedEtag) }
         catch (e: EndedEarly) {
-            val partEtag = etagFile(partFile(target)).takeIf { it.exists() }?.readText() ?: throw e
-            downloadOnce(rel, target, partEtag)
+            val part = partFile(target)
+            val partEtag = etagFile(part).takeIf { it.exists() }?.readText() ?: throw e
+            val cutAt = part.length()
+            downloadOnce(rel, target, partEtag).copy(resumedAt = cutAt)
         }
 
     /** HTTP 416 on a resume: the part reaches past what the server has. */

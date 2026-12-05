@@ -28,6 +28,8 @@ data class RunReport(
     val resolved: List<Resolution> = emptyList(),
     /** Set when the run was told to stop partway ([Executor]'s `stopped`). What's in [done] was done and recorded; the rest wasn't tried. */
     val stopped: Boolean = false,
+    /** Downloads the server cut off partway that were resumed in this run (finding (d)), with how many bytes had come. */
+    val resumed: List<Pair<RelPath, Long>> = emptyList(),
 )
 
 /** How a path that both sides had touched was settled. Nothing is ever lost: see [KeptBoth]. */
@@ -169,6 +171,9 @@ class Executor(
      */
     private val stopped: () -> Boolean = { false },
 ) {
+    /** This run's [RunReport.resumed]; added to from the transfer threads. */
+    private val resumed: MutableList<Pair<RelPath, Long>> = java.util.Collections.synchronizedList(mutableListOf())
+
     init {
         require(!localTrash.canonicalFile.toPath().startsWith(localRoot.canonicalFile.toPath())) { "the trash folder must be outside the pair root" }
     }
@@ -197,6 +202,7 @@ class Executor(
         if (!allowEmptySide) emptySidePause(plan)?.let { return RunReport(emptyList(), plan.conflicts, emptyList(), it) }
         if (!allowMassDelete) massDeletePause(plan)?.let { return RunReport(emptyList(), plan.conflicts, emptyList(), it) }
 
+        resumed.clear()
         val done = mutableListOf<Action>()
         val conflicts = plan.conflicts.toMutableList()
         val failed = mutableListOf<Pair<Action, String>>()
@@ -239,7 +245,7 @@ class Executor(
             for (a in actions) if (a !is Action.Conflict) attempt(a, if (a is Action.KeepBoth) TAKEN_OR_CHANGED else CHANGED) { runOne(a, local, remote, trashRun, resolved) }
         }
         try { sequential(before) } catch (e: RunStopped) {
-            return RunReport(done.toList(), conflicts.toList(), failed.toList(), resolved = resolved.toList(), stopped = true)
+            return RunReport(done.toList(), conflicts.toList(), failed.toList(), resolved = resolved.toList(), stopped = true, resumed = resumed.toList())
         }
         // New files: large ones are tasks of their own, small ones go in bulk
         // batches, one task each. Anything a batch leaves for plain PUT goes in a
@@ -268,11 +274,11 @@ class Executor(
             sequential(after)
         } catch (e: RunStopped) {
             // The transfers already under way finished (they block), and each recorded itself.
-            return synchronized(done) { RunReport(done.toList(), conflicts.toList(), failed.toList(), resolved = resolved.toList(), stopped = true) }
+            return synchronized(done) { RunReport(done.toList(), conflicts.toList(), failed.toList(), resolved = resolved.toList(), stopped = true, resumed = resumed.toList()) }
         }
         // A trash that can't be emptied shouldn't fail the sync; the next run tries again.
         runCatching { emptyTrash(trashKeepDays) }
-        return RunReport(done, conflicts, failed, resolved = resolved.toList())
+        return RunReport(done, conflicts, failed, resolved = resolved.toList(), resumed = resumed.toList())
     }
 
     /** Runs [tasks], [parallelism] at a time, and waits for them all. The first exception is rethrown. */
@@ -412,6 +418,7 @@ class Executor(
     private fun downloadTo(path: RelPath, expectedEtag: String?, knownId: Long?) {
         val target = file(path)
         val res = transfers.download(path, target, expectedEtag)
+        res.resumedAt?.let { resumed += path to it }
         val rec = FileRecord(path, false, if (res.fileId >= 0) res.fileId else knownId ?: -1, res.etag,
             target.lastModified(), target.length(), remoteMtime = target.lastModified(), hash = res.sha256)
         store.put(rec)

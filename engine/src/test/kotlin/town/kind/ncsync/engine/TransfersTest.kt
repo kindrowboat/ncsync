@@ -178,7 +178,7 @@ class TransfersTest {
         cutGets = 1
         val res = transfers().download("big.bin", target, etag)
         assertEquals("0123456789", target.readText())
-        assertEquals(TransferResult(etag, -1, 10, Hashes.sha256("0123456789".toByteArray())), res)
+        assertEquals(TransferResult(etag, -1, 10, Hashes.sha256("0123456789".toByteArray()), resumedAt = 5), res)
         assertEquals(listOf(null, "bytes=5-"), requests.map { it.getHeader("Range") })
         assertEquals("\"$etag\"", requests.last().getHeader("If-Range"))
         assertFalse(Transfers.partFile(target).exists())

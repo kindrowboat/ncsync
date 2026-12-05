@@ -55,6 +55,17 @@ class ExecutorTest {
         assertTrue(plan().isEmpty, DryRun.format(plan()))
     }
 
+    /** Finding (d): a download the server cuts off is resumed in the same run, and the run says so. */
+    @Test fun aCutOffDownloadIsResumedAndReported() {
+        nc.putFile("big.bin", "0123456789"); nc.putFile("small.md", "S")
+        nc.cutOnce += "big.bin"
+        val report = sync()
+        assertTrue(report.failed.isEmpty(), report.toString())
+        assertEquals("0123456789", text("big.bin"))
+        assertEquals(listOf("big.bin" to 5L), report.resumed)
+        assertEquals("bytes=5-", nc.requests.last { it.method == "GET" && it.path!!.endsWith("big.bin") }.getHeader("Range"))
+    }
+
     @Test fun editsAndDeletesOnBothSides() {
         firstSync()
         Thread.sleep(5); local("a.md", "A2")
