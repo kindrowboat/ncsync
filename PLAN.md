@@ -97,13 +97,12 @@ Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database)
 
 ## Where things stand
 
-*Updated 2026-12-04, at the end of session 28. Each session updates this section; its full write-up goes in HISTORY.md.*
+*Updated 2026-12-05, at the end of session 30. Each session updates this section; its full write-up goes in HISTORY.md.*
 
 - **Releases.** v0.2 is out (2026-11-30). The release key is in KeePassXC (`ncsync release key`); `scripts/release.sh` builds, signs and checks locally, and with `--publish` tags and makes the GitHub release.
-- **Since v0.2, committed, not released:** whole-server pairs; the sync-log freeze fix (short run details); a run stops when the network goes and retries; a lock per pair; the `Executor` stops when its worker is stopped; syncs run as a `dataSync` foreground worker; (f) dates that come undone after a download are fixed by hash; (a) HTTP 416 on resume restarts the download; (b) one waiting run per pair, not a storm.
-- **Open findings:** (c) a `:` in a file name fails every run on the phone; it should be skipped with a clear message. (d) "unexpected end of stream" on large downloads (1 GB and up) during busy first syncs; the server's files are right and a later run resumes them, so the likely cause is a time limit on the server's side. Next: resume once within the same run. (a) is fixed in code but unproven on a device.
-- **Tested in session 28:** the tablet's first sync from scratch on the fixed build. 0 uploads, so (e) is most likely gone with the stale partial copy. One run waited behind the first sync instead of a storm, so (b) looks fixed. On the phone, the (f) fix fixed about 25 dates with no false uploads.
-- **Still untested:** that files don't sync over and over once a first sync is through (each run's `done` should fall to about 0).
+- **Since v0.2, committed, not released:** whole-server pairs; the sync-log freeze fix (short run details); a run stops when the network goes and retries; a lock per pair; the `Executor` stops when its worker is stopped; syncs run as a `dataSync` foreground worker; (f) dates that come undone after a download are fixed by hash; (a) HTTP 416 on resume restarts the download; (b) one waiting run per pair, not a storm; (d) a download that ends early resumes once in the same run, and the run details say so.
+- **Stable:** both devices ran overnight (the phone on the session-27 build, the tablet on the latest) with 0 uploads, 0 kept both and 0 pauses (session 29). Files don't sync over and over once a first sync is through.
+- **Open findings:** (c) a `:` in a file name fails every run on the phone; it should be skipped with a clear message. (f) has a known cause now: on shared storage, a file renamed over an existing one takes back the old file's date within seconds. Next: set the date again after the rename (or delete before it), so downloads stop needing a "date fixed" run. (a) and the in-run resume (d) are fixed in code but unproven on a device; a re-download of two large files on the tablet wasn't cut off.
 
 ## Open questions
 
