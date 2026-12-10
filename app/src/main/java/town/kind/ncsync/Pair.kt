@@ -9,7 +9,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.Switch
 import androidx.compose.ui.Alignment
 import androidx.core.content.ContextCompat
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.widget.Toast
+import androidx.compose.material3.TextButton
 import android.net.Uri
 import android.os.Environment
 import android.provider.Settings
@@ -215,9 +220,33 @@ private fun RunCard(r: RunRow) {
             // A big run's detail can be thousands of lines (one per merged, conflicted or failed
             // file). Drawn whole, it froze the screen while a sync was updating its progress.
             val shown = remember(r.detail) { shortDetail(r.detail) }
-            Text(shown, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp))
+            Text(shown, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 12.dp, end = 12.dp))
+            val context = LocalContext.current
+            TextButton(onClick = { copyRunDetails(context, r) }, modifier = Modifier.padding(start = 4.dp)) { Text("Copy run details") }
         }
     }
+}
+
+/**
+ * Puts one run's details on the clipboard as plain text, for pasting into a bug report or a message: what the
+ * app shows on the card, but every stored line. Nothing is sent anywhere; the user sees the text before pasting
+ * it. It holds file names from the run's detail, and nothing else about the phone or the account.
+ */
+private fun copyRunDetails(context: Context, r: RunRow) {
+    val version = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
+    val clip = context.getSystemService(ClipboardManager::class.java)
+    clip.setPrimaryClip(ClipData.newPlainText("ncsync run details", runDetailsText(r, version)))
+    // Android 13+ shows its own note when something is copied.
+    if (Build.VERSION.SDK_INT < 33) Toast.makeText(context, "Run details copied", Toast.LENGTH_SHORT).show()
+}
+
+internal fun runDetailsText(r: RunRow, version: String): String = buildString {
+    val fmt = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM)
+    appendLine("ncsync $version, Android ${Build.VERSION.RELEASE}")
+    appendLine("Run at ${fmt.format(Date(r.startedAt))}, ${"%.1f".format((r.finishedAt - r.startedAt) / 1000.0)} s")
+    appendLine("${r.done} done, ${r.conflicts} conflict(s), ${r.failed} failed")
+    appendLine()
+    append(r.detail)
 }
 
 /** The first [keep] lines of a run's detail, and how many more there are. The full text stays in the database. */

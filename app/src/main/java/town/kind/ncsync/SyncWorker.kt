@@ -36,6 +36,7 @@ import town.kind.ncsync.engine.Resolution
 import town.kind.ncsync.engine.Executor
 import town.kind.ncsync.engine.IgnoreRules
 import town.kind.ncsync.engine.LocalScanner
+import town.kind.ncsync.engine.PhoneNames
 import town.kind.ncsync.engine.RemoteLister
 import town.kind.ncsync.engine.RunPause
 import town.kind.ncsync.engine.ServerProbe
@@ -111,13 +112,21 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         val allowEmptySide = inputData.getBoolean(KEY_ALLOW_EMPTY_SIDE, false)
         val dao = SyncDb.get(applicationContext).dao()
         val started = System.currentTimeMillis()
-        fun log(done: Int = 0, conflicts: Int = 0, failed: Int = 0, paused: RunPause? = null, detail: String) =
+        /**
+         * Records the run for the sync log, and says in one logcat line how it went, so `adb logcat -s ncsync`
+         * tells a night's story even on the release build. [outcome] is that line's reason: counts and kinds
+         * only, never a path or a file name (the detail has those, and the user sees it before sharing it).
+         */
+        fun log(done: Int = 0, conflicts: Int = 0, failed: Int = 0, paused: RunPause? = null, skipped: Int = 0, outcome: String, detail: String) {
+            val secs = (System.currentTimeMillis() - started) / 1000
+            Log.i(TAG, "run of pair $pairId: $outcome; $done done, $conflicts conflict(s), $failed failed, $skipped skipped; ${secs}s")
             dao.insertRun(RunRow(pairId = pairId, startedAt = started, finishedAt = System.currentTimeMillis(),
                 done = done, conflicts = conflicts, failed = failed, pausedDeletes = (paused as? RunPause.MassDelete)?.files,
                 pauseKind = when (paused) { is RunPause.MassDelete -> "mass"; is RunPause.EmptySide -> "empty"; null -> null },
                 // A row over about 2 MB can't be read back (SQLiteBlobTooBigException), and the app
                 // shows only the first lines anyway: a run that failed 29,574 files did that.
                 pauseMessage = paused?.message, detail = shortDetail(detail, keep = DETAIL_LINES)))
+        }
 
         var lastShown = 0L
         var lastDone = 0; var lastTotal = 0
@@ -139,12 +148,12 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         try {
             val pair = dao.pair(pairId) ?: return@withContext Result.failure()
             val account = CredentialStore(applicationContext).load()
-                ?: run { log(detail = "Not signed in: sign in again, then sync."); return@withContext Result.failure() }
-            if (!Environment.isExternalStorageManager()) { log(detail = "ncsync doesn't have all-files access."); return@withContext Result.failure() }
+                ?: run { log(outcome = "not signed in", detail = "Not signed in: sign in again, then sync."); return@withContext Result.failure() }
+            if (!Environment.isExternalStorageManager()) { log(outcome = "no all-files access", detail = "ncsync doesn't have all-files access."); return@withContext Result.failure() }
             val root = File(pair.localPath)
             if (!root.isDirectory) {
                 val msg = "The phone folder ${pair.localPath} doesn't exist."
-                log(detail = msg)
+                log(outcome = "the phone folder is missing", detail = msg)
                 // Not a pause: there's nothing to "run anyway" until the folder is back (an unmounted card, say).
                 notifyStopped(pairId, "missing", "Sync stopped: the phone folder is missing", "$msg Nothing was done. Put it back, or change the pair in ncsync.")
                 return@withContext Result.failure()
@@ -159,7 +168,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 val parent = pair.remotePath.substringBeforeLast('/', "")
                 val name = pair.remotePath.substringAfterLast('/')
                 val parentDav = WebDav(http, account, info.userId, parent)
-                if (parentDav.stat() == null) { log(detail = "The server folder ${pair.remotePath} doesn't exist, nor its parent."); return@withContext Result.failure() }
+                if (parentDav.stat() == null) { log(outcome = "the server folder is missing", detail = "The server folder ${pair.remotePath} doesn't exist, nor its parent."); return@withContext Result.failure() }
                 Transfers(parentDav, false).mkdir(name)
             }
 
@@ -172,7 +181,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             val remoteSnap = RemoteLister(dav).snapshot(store).snapshot
             show("Working out what changed")
             val bases = FileBaseStore(baseDir(applicationContext, pairId))
-            val plan = SyncEngine(store, IgnoreRules.NONE, localRoot = root, bases = bases).plan(
+            val plan = SyncEngine(store, IgnoreRules.NONE, localRoot = root, bases = bases, cantStore = PhoneNames::problem).plan(
                 localSnap,
                 remoteSnap,
                 runCatching { ChangeSource.valueOf(inputData.getString(KEY_SOURCE) ?: "") }.getOrDefault(ChangeSource.SCAN),
@@ -203,8 +212,16 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 report.conflicts.forEach { add("Conflict: ${it.path}: ${it.reason}") }
                 report.resumed.forEach { (path, at) -> add("resumed after the server cut it off at ${"%,d".format(at)} bytes: $path") }
                 report.failed.forEach { (a, e) -> add("Failed: ${a.path}: $e") }
+                plan.classification.unstorable.forEach { (path, why) -> add("Skipped: $path: $why") }
             }
-            log(report.done.size, report.conflicts.size, report.failed.size, report.paused, lines.joinToString("\n"))
+            val outcome = when {
+                report.paused is RunPause.MassDelete -> "paused, would delete ${(report.paused as RunPause.MassDelete).files} files"
+                report.paused is RunPause.EmptySide -> "paused, a side is empty or missing"
+                report.stopped -> "stopped by Android after $lastDone of $lastTotal"
+                else -> "finished"
+            }
+            log(report.done.size, report.conflicts.size, report.failed.size, report.paused, plan.classification.unstorable.size,
+                outcome, lines.joinToString("\n"))
             notifyConflicts(report.resolved.filterIsInstance<Resolution.KeptBoth>())
             notifyPause(pairId, report.paused)
             // WorkManager starts a stopped job again itself; retry says the same if it asks.
@@ -215,11 +232,13 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             // Executor then stops. What finished is recorded, so WorkManager tries again with backoff.
             Log.w(TAG, "sync couldn't reach the server, will retry: $e")
             val got = if (lastDone > 0) " after $lastDone of $lastTotal" else ""
-            log(detail = "Couldn't reach the server$got (${e.javaClass.simpleName}); trying again shortly.")
+            log(outcome = "couldn't reach the server$got (${e.javaClass.simpleName})",
+                detail = "Couldn't reach the server$got (${e.javaClass.simpleName}); trying again shortly.")
             if (runAttemptCount < 5) Result.retry() else Result.failure()
         } catch (e: Exception) {
             Log.w(TAG, "sync failed: $e")
-            log(detail = "Stopped: ${e.javaClass.simpleName}: ${e.message}")
+            // The message may name a file, so the logcat line gets the error's kind only.
+            log(outcome = "stopped by an error (${e.javaClass.simpleName})", detail = "Stopped: ${e.javaClass.simpleName}: ${e.message}")
             Result.failure()
         } finally {
             http.dispatcher.executorService.shutdown()
