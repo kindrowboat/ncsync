@@ -92,8 +92,8 @@ class ChangeWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             }
         }
         val relevant = uris.isEmpty() || verdicts.any { it.second }
-        Log.d(TAG, "change trigger: ${uris.size} uri(s), ${inPair.size} in the pair, relevant=$relevant")
-        verdicts.forEach { (p, r) -> Log.d(TAG, "  ${if (r) "change" else "echo"}: ${p?.removePrefix(pair.localPath + "/") ?: "(row gone)"}") }
+        if (Logs.detailed) Log.d(TAG, "change trigger: ${uris.size} uri(s), ${inPair.size} in the pair, relevant=$relevant")
+        if (Logs.detailed) verdicts.forEach { (p, r) -> Log.d(TAG, "  ${if (r) "change" else "echo"}: ${p?.removePrefix(pair.localPath + "/") ?: "(row gone)"}") }
         if (relevant) SyncWorker.syncNow(applicationContext, pairId, source = ChangeSource.CONTENT_TRIGGER)
         // Re-arm. This worker is still running, so APPEND queues the next one behind it
         // (REPLACE would cancel this one); the next one waits for the next change.

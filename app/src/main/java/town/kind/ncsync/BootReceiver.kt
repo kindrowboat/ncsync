@@ -18,6 +18,6 @@ class BootReceiver : BroadcastReceiver() {
         // refused (ForegroundServiceStartNotAllowedException), and then the app's next
         // opening brings it back.
         runCatching { LiveService.refresh(context) }
-            .onFailure { Log.w("ncsync", "live mode didn't restart after ${intent.action}: $it") }
+            .onFailure { Log.w("ncsync", "live mode didn't restart after ${intent.action}: ${Logs.err(it)}") }
     }
 }

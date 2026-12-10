@@ -22,12 +22,44 @@ android {
         manifestPlaceholders["appLabel"] = "ncsync"
     }
 
-    // Debug builds install next to a release, with their own data and sign-in,
-    // so trying a change never means uninstalling the real app.
+    // The dev key signs Ko-op's own everyday app, so any of their machines can build an update to it.
+    // It never goes in the repo: the keystore's path and passwords come from Gradle properties
+    // (~/.gradle/gradle.properties) or environment variables. Without them, the dev APK is unsigned.
+    fun devSetting(name: String): String? =
+        providers.gradleProperty("ncsync.dev.$name").orNull
+            ?: System.getenv("NCSYNC_DEV_" + name.replace(Regex("([A-Z])"), "_$1").uppercase())
+    val devKeystore = devSetting("keystore")
+    signingConfigs {
+        if (devKeystore != null) create("dev") {
+            storeFile = file(devKeystore)
+            storePassword = devSetting("storePassword")
+            keyAlias = devSetting("keyAlias") ?: "ncsync-dev"
+            keyPassword = devSetting("keyPassword") ?: storePassword
+        }
+    }
+
+    // Three apps, each with its own data and sign-in, so they install side by side:
+    // - release (town.kind.ncsync): the published app, not debuggable, signed by scripts/release.sh.
+    // - dev (.dev): Ko-op's everyday app. The release build with debugging on and detailed logs,
+    //   signed with the shared dev key.
+    // - debug (.debug): for trying unfinished work.
     buildTypes {
+        release {
+            buildConfigField("boolean", "DETAILED_LOGS", "false")
+        }
+        create("dev") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".dev"
+            isDebuggable = true
+            manifestPlaceholders["appLabel"] = "ncsync dev"
+            buildConfigField("boolean", "DETAILED_LOGS", "true")
+            signingConfig = signingConfigs.findByName("dev")
+            matchingFallbacks += "release"
+        }
         debug {
             applicationIdSuffix = ".debug"
             manifestPlaceholders["appLabel"] = "ncsync debug"
+            buildConfigField("boolean", "DETAILED_LOGS", "true")
         }
     }
 
@@ -35,7 +67,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
 
     // Leave out AGP's encrypted dependency report (readable only by Google);
     // IzzyOnDroid and F-Droid ask for this.

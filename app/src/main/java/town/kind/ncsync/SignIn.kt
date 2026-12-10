@@ -64,7 +64,7 @@ class SignInModel(app: Application) : AndroidViewModel(app) {
                     ok = try {
                         withContext(Dispatchers.IO) { flow.poll(started) }
                     } catch (e: IOException) {
-                        Log.w(TAG, "login poll failed, trying again: $e")
+                        Log.w(TAG, "login poll failed, trying again: ${Logs.err(e)}")
                         http.connectionPool.evictAll()
                         null
                     }
@@ -77,7 +77,7 @@ class SignInModel(app: Application) : AndroidViewModel(app) {
                 val info = withContext(Dispatchers.IO) {
                     try { ServerProbe.detect(http, approved.account()) }
                     catch (e: IOException) {
-                        Log.w(TAG, "check of the new app password failed, trying once more: $e")
+                        Log.w(TAG, "check of the new app password failed, trying once more: ${Logs.err(e)}")
                         http.connectionPool.evictAll()
                         ServerProbe.detect(http, approved.account())
                     }
@@ -91,7 +91,7 @@ class SignInModel(app: Application) : AndroidViewModel(app) {
             } catch (e: DavException) {
                 _state.value = SignInState.SignedOut("The server said: ${e.message}")
             } catch (e: IOException) {
-                Log.w(TAG, "sign-in failed: $e")
+                Log.w(TAG, "sign-in failed: ${Logs.err(e)}")
                 _state.value = SignInState.SignedOut("Couldn't reach the server (${e.javaClass.simpleName}: ${e.message})")
             } catch (e: IllegalArgumentException) {
                 _state.value = SignInState.SignedOut("That doesn't look like a web address.")

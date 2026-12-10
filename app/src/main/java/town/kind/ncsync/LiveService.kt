@@ -88,23 +88,23 @@ class LiveService : Service() {
         if (pair == null || account == null) { stopSelf(); return }
         val client = OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).pingInterval(0, TimeUnit.SECONDS).build().also { http = it }
         val ws = runCatching { ServerProbe.detect(client, account).pushWebSocket }.getOrElse {
-            Log.w(TAG, "live: server check failed: $it")
+            Log.w(TAG, "live: server check failed: ${Logs.err(it)}")
             update("Couldn't reach the server; live mode will try again when it restarts.")
             return
         }
         if (ws == null) { update("This server has no Client Push (notify_push), so changes there arrive every 15 minutes."); return }
         push = PushClient(client, account, ws, object : PushClient.Listener {
             override fun onConnected(firstTime: Boolean) {
-                Log.d(TAG, "live: connected (first time: $firstTime)")
+                if (Logs.detailed) Log.d(TAG, "live: connected (first time: $firstTime)")
                 update(listening())
                 // Catch up on anything that changed before we were listening.
                 if (firstTime) SyncWorker.syncNow(this@LiveService, pair.id, source = ChangeSource.PUSH)
             }
             override fun onChange(fileIds: List<Long>?) {
-                Log.d(TAG, "push: ${fileIds?.size ?: "unknown"} id(s)")
+                if (Logs.detailed) Log.d(TAG, "push: ${fileIds?.size ?: "unknown"} id(s)")
                 SyncWorker.syncNow(this@LiveService, pair.id, source = ChangeSource.PUSH)
             }
-            override fun onDisconnected(reason: String) { Log.w(TAG, "push: disconnected: $reason"); update("Reconnecting to the server…") }
+            override fun onDisconnected(reason: String) { Log.w(TAG, "push: disconnected: ${if (Logs.detailed) reason else "(detail hidden)"}"); update("Reconnecting to the server…") }
             override fun onRefused(message: String) { update("The server refused the push sign-in: $message") }
         }).also { it.start() }
     }
@@ -201,7 +201,7 @@ class ChargingWorker(context: Context, params: WorkerParameters) : Worker(contex
     override fun doWork(): Result {
         // Refused unless ncsync is exempt from battery optimisation; the app shows that.
         runCatching { LiveService.refresh(applicationContext) }
-            .onFailure { Log.w("ncsync", "live mode couldn't start on charging: $it") }
+            .onFailure { Log.w("ncsync", "live mode couldn't start on charging: ${Logs.err(it)}") }
         return Result.success()
     }
 }

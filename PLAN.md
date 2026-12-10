@@ -97,11 +97,12 @@ Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database)
 
 ## Where things stand
 
-*Updated 2026-12-10, at the end of session 33. Each session updates this section; its full write-up goes in HISTORY.md.*
+*Updated 2026-12-10, in session 34. Each session updates this section; its full write-up goes in HISTORY.md.*
 
 - **Releases.** v0.2 is out (2026-11-30). v0.3 is prepared (versionCode 3, the changelog) but not released: Ko-op and Claude run `scripts/release.sh --publish` together. The release key is in KeePassXC (`ncsync release key`).
 - **Since v0.2, committed, not released:** whole-server pairs; the sync-log freeze fix; a run stops when the network goes and retries; a lock per pair; syncs run as a `dataSync` foreground worker; (a) HTTP 416 on resume restarts the download; (b) one waiting run per pair; (d) a cut-off download resumes once in the same run; (f) the date is set again after a download or merge replaces a file, with the "date fixed by hash" repair as the fallback; (c) a server name the phone can't store is skipped with a reason; "Copy run details" and one `Log.i` line per run.
 - **Stable:** both devices ran overnight with 0 uploads, 0 kept both and 0 pauses (session 29), before the (c) and (f) fixes.
+- **Session 34:** a `dev` build type (`town.kind.ncsync.dev`, "ncsync dev"): the release build, debuggable, signed with a shared dev key whose path and passwords come from `~/.gradle/gradle.properties` (`ncsync.dev.keystore`, `ncsync.dev.storePassword`) or `NCSYNC_DEV_*`; never in the repo. Release builds now leave out `Log.d` lines, paths and error messages in logcat (`Logs.kt`, 4a); debug and dev keep them.
 - **Not yet seen on a device:** (a), (d), and session 33's (c), (f) and diagnostics. Development is on T16 now (`~/wrk/ncsync`); its adb key isn't paired with either device.
 
 ## Open questions

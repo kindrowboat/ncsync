@@ -91,7 +91,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         nm.createNotificationChannel(NotificationChannel(SYNC_CHANNEL, "Syncing", NotificationManager.IMPORTANCE_LOW))
         try { setForeground(syncNote(text)) } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
-            Log.w(TAG, "couldn't run the sync in the foreground, going on as a plain job: $e")
+            Log.w(TAG, "couldn't run the sync in the foreground, going on as a plain job: ${Logs.err(e)}")
             foreground = false
         }
     }
@@ -230,14 +230,14 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             // Seen on the phone: a job runs while Android still blocks the app's network
             // (UnknownHostException), or the network goes partway through a run, which the
             // Executor then stops. What finished is recorded, so WorkManager tries again with backoff.
-            Log.w(TAG, "sync couldn't reach the server, will retry: $e")
+            Log.w(TAG, "sync couldn't reach the server, will retry: ${Logs.err(e)}")
             val got = if (lastDone > 0) " after $lastDone of $lastTotal" else ""
             log(outcome = "couldn't reach the server$got (${e.javaClass.simpleName})",
                 detail = "Couldn't reach the server$got (${e.javaClass.simpleName}); trying again shortly.")
             if (runAttemptCount < 5) Result.retry() else Result.failure()
         } catch (e: Exception) {
-            Log.w(TAG, "sync failed: $e")
-            // The message may name a file, so the logcat line gets the error's kind only.
+            Log.w(TAG, "sync failed: ${Logs.err(e)}")
+            // The message may name a file: a release build logs the error's kind only (see Logs).
             log(outcome = "stopped by an error (${e.javaClass.simpleName})", detail = "Stopped: ${e.javaClass.simpleName}: ${e.message}")
             Result.failure()
         } finally {
@@ -256,11 +256,11 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         val shared = File(Environment.getExternalStorageDirectory(), TRASH_DIR)
         val inside = shared.canonicalFile.toPath().startsWith(root.canonicalFile.toPath())
         if (inside) {
-            Log.w(TAG, "using the private trash: the pair folder ${root.path} is or holds ${shared.path}")
+            Log.w(TAG, "using the private trash: the pair folder ${Logs.path(root.path)} is or holds ${Logs.path(shared.path)}")
             return private
         }
         if (private.isDirectory && private.list().orEmpty().isNotEmpty()) {
-            runCatching { moveTrash(private, shared) }.onFailure { Log.w(TAG, "couldn't move the old trash to ${shared.path}: $it") }
+            runCatching { moveTrash(private, shared) }.onFailure { Log.w(TAG, "couldn't move the old trash to ${Logs.path(shared.path)}: ${Logs.err(it)}") }
         }
         return shared
     }
@@ -283,7 +283,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                     if (sameBytes(run, dest)) run.delete()
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "couldn't move old trash ${run.name}: $e")
+                Log.w(TAG, "couldn't move old trash ${run.name}: ${Logs.err(e)}")
             }
         }
     }
