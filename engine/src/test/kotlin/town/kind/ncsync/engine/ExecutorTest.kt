@@ -55,6 +55,21 @@ class ExecutorTest {
         assertTrue(plan().isEmpty, DryRun.format(plan()))
     }
 
+    /** Finding (c), end to end: the skipped file stays on the server, nothing fails, and the next plan is empty. */
+    @Test fun aNameThePhoneCantStoreIsSkippedNotFailed() {
+        nc.putFile("ok.md", "O"); nc.putFile("2026-12-07 a:b.err", "E")
+        val phone = SyncEngine(store, IgnoreRules.NONE, cantStore = PhoneNames::problem)
+        val first = phone.plan(localSnapshot(LocalScanner.scan(root.toPath())), nc.snapshot())
+        val report = executor().run(first)
+        assertTrue(report.failed.isEmpty(), report.toString())
+        assertEquals("O", text("ok.md")); assertNull(text("2026-12-07 a:b.err"))
+        assertEquals("E", nc.text("2026-12-07 a:b.err"))
+        assertTrue(DryRun.summary(first).endsWith(", 1 skipped (a name the phone can't store)"), DryRun.summary(first))
+        val again = phone.plan(localSnapshot(LocalScanner.scan(root.toPath())), nc.snapshot())
+        assertTrue(again.isEmpty, DryRun.format(again))
+        assertEquals(listOf("2026-12-07 a:b.err"), again.classification.unstorable.map { it.first })
+    }
+
     /** Finding (f): a download over an existing file keeps the server's date, and the record has that date. */
     @Test fun aDownloadOverAFileKeepsTheServersDate() {
         firstSync()

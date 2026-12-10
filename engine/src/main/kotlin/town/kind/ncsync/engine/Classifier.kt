@@ -39,6 +39,11 @@ data class Classification(
     val changes: List<Change>,
     /** Paths skipped because of an ignore rule, with the rule that matched. */
     val ignored: List<Pair<RelPath, IgnoreRule>>,
+    /**
+     * Paths skipped because the phone can't hold their name (finding (c)), with why. Only the topmost of a
+     * skipped folder is listed; everything inside it is skipped too.
+     */
+    val unstorable: List<Pair<RelPath, String>> = emptyList(),
 )
 
 /**
@@ -49,6 +54,12 @@ class Classifier(
     private val ignore: IgnoreRules = IgnoreRules.NONE,
     /** Server mtimes have one-second precision. */
     private val mtimeToleranceMs: Long = 1000,
+    /**
+     * Why the phone can't hold [RelPath]'s name, or null if it can ([PhoneNames.problem] on a phone). A server
+     * path with such a name that the phone has never held (not on the phone, no record) is left out, like an
+     * ignored one: it isn't downloaded, and it's never deleted for being missing on the phone.
+     */
+    private val cantStore: (RelPath) -> String? = { null },
 ) {
     fun classify(
         local: Snapshot<LocalEntry>,
@@ -61,8 +72,20 @@ class Classifier(
             ignored += path to rule
             return false
         }
+        // Only a server path the phone has never held is skipped for its name: one that is on the phone, or
+        // was synced before, evidently can be stored, and must keep syncing (deletes included).
+        val recorded = records.mapTo(HashSet()) { it.path }
+        val unstorable = mutableListOf<Pair<RelPath, String>>()
+        fun storable(path: RelPath): Boolean {
+            if (path in local.byPath || path in recorded) return true
+            val why = cantStore(path) ?: return true
+            unstorable += path to why
+            return false
+        }
         val loc = LinkedHashMap<RelPath, LocalEntry>().apply { local.byPath.values.filter { keep(it.path, it.isDir) }.forEach { put(it.path, it) } }
-        val rem = LinkedHashMap<RelPath, RemoteEntry>().apply { remote.byPath.values.filter { keep(it.path, it.isDir) }.forEach { put(it.path, it) } }
+        val rem = LinkedHashMap<RelPath, RemoteEntry>().apply {
+            remote.byPath.values.filter { keep(it.path, it.isDir) && storable(it.path) }.forEach { put(it.path, it) }
+        }
         val rec = LinkedHashMap<RelPath, FileRecord>().apply {
             records.filter { ignore.matchingRule(it.path, it.isDir) == null }.forEach { put(it.path, it) }
         }
@@ -75,7 +98,9 @@ class Classifier(
         changes += moves
         val all = (loc.keys + rem.keys + rec.keys).toSortedSet()
         for (path in all) changes += classifyOne(path, loc[path], rem[path], rec[path])
-        return Classification(changes, ignored.distinctBy { it.first }.sortedBy { it.first })
+        val skipped = unstorable.distinctBy { it.first }
+        return Classification(changes, ignored.distinctBy { it.first }.sortedBy { it.first },
+            skipped.filter { (p, _) -> skipped.none { (q, _) -> q != p && p.isAtOrUnder(q) } }.sortedBy { it.first })
     }
 
     private fun classifyOne(path: RelPath, l: LocalEntry?, r: RemoteEntry?, rec: FileRecord?): Change {

@@ -44,6 +44,8 @@ class SyncEngine(
     private val clock: () -> Long = System::currentTimeMillis,
     private val localRoot: java.io.File? = null,
     private val bases: BaseStore? = null,
+    /** See [Classifier]'s `cantStore`: on a phone, [PhoneNames.problem]. */
+    private val cantStore: (RelPath) -> String? = { null },
 ) {
     fun plan(
         local: Snapshot<LocalEntry>, remote: Snapshot<RemoteEntry>, source: ChangeSource = ChangeSource.SCAN,
@@ -51,7 +53,7 @@ class SyncEngine(
     ): Plan {
         val redated = redate(local)
         val records = store.allRecords()
-        val c = Classifier(ignore).classify(local, remote, records)
+        val c = Classifier(ignore, cantStore = cantStore).classify(local, remote, records)
         noteChanges(c, firstSync = records.isEmpty(), source = source)
         // Count only what the sync considers: a wiped folder that still holds an ignored file is still empty.
         val localKept = local.byPath.values.count { !ignore.isIgnored(it.path, it.isDir) }

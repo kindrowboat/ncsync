@@ -181,6 +181,37 @@ class ClassifierTest {
         assertEquals(listOf("a.tmp", "b.tmp", "cache", "cache/x"), r.ignored.map { it.first })
     }
 
+    /** Finding (c): a name the phone can't store is skipped and reported, not downloaded and failed every run. */
+    @Test fun aServerNameThePhoneCantStoreIsSkippedAndReported() {
+        val r = Classifier(cantStore = PhoneNames::problem).classify(
+            localSnapshot(listOf(Fx.lf("keep.md"))),
+            remoteSnapshot(listOf(Fx.rf("keep.md", 1), Fx.rf("a:b.md", 2), Fx.rd("x:y", 3), Fx.rf("x:y/in.md", 4))),
+            listOf(Fx.recf("keep.md", 1)),
+        )
+        assertEquals(listOf<Change>(Change.Unchanged("keep.md", false)), r.changes)
+        assertEquals(listOf("a:b.md", "x:y"), r.unstorable.map { it.first })
+        assertEquals("the phone can't store \u201c:\u201d in a name; this name has it", r.unstorable.first().second)
+    }
+
+    /** A name the phone already holds (on the phone, or synced before) keeps syncing, deletes included. */
+    @Test fun aNameThePhoneAlreadyHoldsIsNotSkipped() {
+        val r = Classifier(cantStore = PhoneNames::problem).classify(
+            localSnapshot(listOf(Fx.lf("q?.md", size = 11))),
+            remoteSnapshot(listOf(Fx.rf("q?.md", 1), Fx.rf("gone?.md", 2))),
+            listOf(Fx.recf("q?.md", 1), Fx.recf("gone?.md", 2)),
+        )
+        assertTrue(r.unstorable.isEmpty())
+        assertTrue(r.changes.single { it.path == "q?.md" } is Change.LocalChanged)
+        assertTrue(r.changes.single { it.path == "gone?.md" } is Change.DeletedLocal)
+    }
+
+    @Test fun phoneNames() {
+        assertEquals(null, PhoneNames.problem("notes/plain name (1).md"))
+        assertEquals("the phone can't store \u201c:\u201d in a name; the folder name \u201ca:b\u201d has it", PhoneNames.problem("a:b/c.md"))
+        assertEquals("the phone can't store \u201c?\u201d, \u201c*\u201d in a name; this name has it", PhoneNames.problem("what?*.md"))
+        assertEquals("the phone can't store a control character in a name; this name has it", PhoneNames.problem("tab\there\u0001.md"))
+    }
+
     @Test fun recordedFolderWithChangedEtagIsStillUnchanged() {
         // Folder ETags change whenever anything inside changes; that's not a change to the folder.
         val r = c(listOf(Fx.ld("d")), listOf(Fx.rd("d", 10, etag = "moved-on")), listOf(Fx.recd("d", 10)))

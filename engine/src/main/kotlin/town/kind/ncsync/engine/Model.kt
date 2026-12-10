@@ -85,3 +85,23 @@ object Hashes {
 
     private fun hex(d: ByteArray) = d.joinToString("") { "%02x".format(it) }
 }
+
+/**
+ * Names a phone's shared storage refuses. Finding (c): on the phone, writing a file with `:` in its name fails
+ * with `EPERM`, so every run failed it again. Android's shared storage takes FAT's rules for names (see
+ * `FileUtils.isValidFatFilenameChar` in Android): none of `"*:<>?\|`, and no control characters. Only `:` has
+ * been seen on a device; the rest are refused by the same rule.
+ */
+object PhoneNames {
+    private const val BAD = "\"*:<>?\\|"
+
+    private fun isBad(c: Char) = c in BAD || c.code < 0x20 || c.code == 0x7f
+
+    /** Why the phone can't store [path] (the first part of it that it can't), or null if it can. */
+    fun problem(path: RelPath): String? {
+        val part = path.split('/').firstOrNull { name -> name.any(::isBad) } ?: return null
+        val chars = part.filter(::isBad).map { c -> if (c in BAD) "\u201c$c\u201d" else "a control character" }.distinct().joinToString(", ")
+        val what = if (part == path.name()) "this name" else "the folder name \u201c$part\u201d"
+        return "the phone can't store $chars in a name; $what has it"
+    }
+}

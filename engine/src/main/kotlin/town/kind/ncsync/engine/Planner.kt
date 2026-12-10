@@ -157,6 +157,13 @@ object DryRun {
             acts.take(maxPerSection).forEach { appendLine("  " + line(it, restored)) }
             if (acts.size > maxPerSection) appendLine("  … and ${acts.size - maxPerSection} more")
         }
+        val skipped = plan.classification.unstorable
+        if (skipped.isNotEmpty()) {
+            appendLine()
+            appendLine("skipped, the phone can't store the name (${skipped.size}):")
+            skipped.take(maxPerSection).forEach { (p, why) -> appendLine("  $p: $why") }
+            if (skipped.size > maxPerSection) appendLine("  … and ${skipped.size - maxPerSection} more")
+        }
         val ign = plan.classification.ignored
         if (ign.isNotEmpty()) {
             appendLine()
@@ -182,7 +189,8 @@ object DryRun {
         return "${up.size} upload(s) (${human(up.sumOf { it.size })}), ${down.size} download(s) (${human(down.sumOf { it.size })}), " +
             "${plan.localDeletes.size} delete(s) on phone, ${plan.remoteDeletes.size} on server, " +
             "${a.count { it is Action.MoveLocal || it is Action.MoveRemote }} move(s), $resolutions, ${plan.conflicts.size} conflict(s), " +
-            "${a.count { it is Action.Adopt } + plan.classification.changes.count { it is Change.Unchanged } + same} already in sync"
+            "${a.count { it is Action.Adopt } + plan.classification.changes.count { it is Change.Unchanged } + same} already in sync" +
+            plan.classification.unstorable.size.let { if (it > 0) ", $it skipped (a name the phone can't store)" else "" }
     }
 
     private fun label(a: Action) = when (a) {
