@@ -515,7 +515,7 @@ class Executor(
                     // Server first, only if it is still what we read; then the phone, only if it still is.
                     val res = transfers.upload(path, tmp, a.remote.etag, a.remote.fileId)
                     expectLocal(path, stat)
-                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                    replaceKeepingDate(tmp, target)
                     val rec = FileRecord(path, false, if (res.fileId >= 0) res.fileId else fileId, res.etag,
                         target.lastModified(), target.length(), remoteMtime = target.lastModified() / 1000 * 1000,
                         hash = Hashes.sha256(merged))

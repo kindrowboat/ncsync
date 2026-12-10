@@ -104,6 +104,9 @@ class FakeNextcloud : AutoCloseable {
             "GET" -> {
                 if (node == null || node.isDir) return MockResponse().setResponseCode(404)
                 val r = MockResponse().setHeader("ETag", "\"${node.etag}\"")
+                // As Nextcloud does; only when the test gave the file a date.
+                if (node.mtime > 0) r.setHeader("Last-Modified", java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME
+                    .format(java.time.Instant.ofEpochMilli(node.mtime).atZone(java.time.ZoneOffset.UTC)))
                 if (cutOnce.remove(rel)) r.setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
                 val from = req.getHeader("Range")?.removePrefix("bytes=")?.removeSuffix("-")?.toInt()
                 if (from != null && req.getHeader("If-Range")?.trim('"') == node.etag && from < node.bytes.size)

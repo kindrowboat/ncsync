@@ -308,4 +308,17 @@ class TransfersTest {
             .protocol(okhttp3.Protocol.HTTP_1_1).code(201).message("").header("OC-FileId", "00049458418ocb96bjbbs5t").build()
         assertEquals(49458418L, Transfers.fileIdOf(r))
     }
+
+    /**
+     * Finding (f): the replace-rename gives the new file its own date. On a desktop file system the date doesn't
+     * come undone after a rename, so this checks the contract only; the undoing was seen on the phone.
+     */
+    @Test fun replaceKeepingDateKeepsTheNewFilesDate() {
+        val old = File(dir, "a.md").apply { writeText("old"); setLastModified(1_600_000_000_000) }
+        val new = File(dir, "a.md.part").apply { writeText("new"); setLastModified(1_700_000_000_000) }
+        replaceKeepingDate(new, old)
+        assertEquals("new", old.readText())
+        assertEquals(1_700_000_000_000, old.lastModified())
+        assertFalse(new.exists())
+    }
 }

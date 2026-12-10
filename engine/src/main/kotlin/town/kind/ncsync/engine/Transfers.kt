@@ -131,7 +131,7 @@ class Transfers(
             r.header("Last-Modified")?.let(WebDav::parseHttpDate)?.let { part.setLastModified(it) }
             // Hashed from our own part file, before it takes the name. See [FileRecord.hash] for why.
             val sha = if (part.length() <= Hashes.MAX_BYTES) Hashes.sha256(part) else null
-            Files.move(part.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            replaceKeepingDate(part, target)
             partEtag.delete()
             return TransferResult(etag, fileIdOf(r), target.length(), sha)
         }
@@ -510,4 +510,23 @@ class Transfers(
         /** `OC-FileId` looks like `00049458418ocb96bjbbs5t`: the number, then the instance ID. */
         internal fun fileIdOf(r: Response) = r.header("OC-FileId")?.takeWhile { it.isDigit() }?.toLongOrNull() ?: -1L
     }
+}
+
+/**
+ * Renames [from] over [to], atomically, and gives [to] [from]'s date again afterwards.
+ *
+ * Finding (f): on Android's shared storage, a file renamed over an existing one takes back the replaced file's
+ * date within a few seconds, though the new content stays. Seen with `mv` and `stat` on the phone; setting the
+ * date again after the rename held (checked for 28 s), and so did deleting the old file first. Deleting first
+ * would leave a moment with no file at all: if the app died then, the next scan would see the file deleted on
+ * the phone and delete it on the server too. Setting the date again keeps the rename atomic: the file always
+ * holds either the old content or the new.
+ *
+ * The caller records [to]'s date after this returns. The "date fixed by hash" repair in [SyncEngine] stays as
+ * the fallback, should the date still come undone.
+ */
+internal fun replaceKeepingDate(from: File, to: File) {
+    val date = from.lastModified()
+    Files.move(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+    if (date > 0) to.setLastModified(date)
 }

@@ -55,6 +55,16 @@ class ExecutorTest {
         assertTrue(plan().isEmpty, DryRun.format(plan()))
     }
 
+    /** Finding (f): a download over an existing file keeps the server's date, and the record has that date. */
+    @Test fun aDownloadOverAFileKeepsTheServersDate() {
+        firstSync()
+        nc.putFile("c.md", "C2", mtime = 1_700_000_000_000)
+        val report = sync()
+        assertTrue(report.failed.isEmpty(), report.toString())
+        assertEquals(1_700_000_000_000, File(root, "c.md").lastModified())
+        assertEquals(1_700_000_000_000, store.record("c.md")!!.localMtime)
+    }
+
     /** Finding (d): a download the server cuts off is resumed in the same run, and the run says so. */
     @Test fun aCutOffDownloadIsResumedAndReported() {
         nc.putFile("big.bin", "0123456789"); nc.putFile("small.md", "S")
