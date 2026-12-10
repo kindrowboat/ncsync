@@ -97,12 +97,12 @@ Kotlin, Jetpack Compose (UI), OkHttp (WebDAV + WebSocket), Room (state database)
 
 ## Where things stand
 
-*Updated 2026-12-05, at the end of session 30. Each session updates this section; its full write-up goes in HISTORY.md.*
+*Updated 2026-12-10, at the end of session 33. Each session updates this section; its full write-up goes in HISTORY.md.*
 
-- **Releases.** v0.2 is out (2026-11-30). The release key is in KeePassXC (`ncsync release key`); `scripts/release.sh` builds, signs and checks locally, and with `--publish` tags and makes the GitHub release.
-- **Since v0.2, committed, not released:** whole-server pairs; the sync-log freeze fix (short run details); a run stops when the network goes and retries; a lock per pair; the `Executor` stops when its worker is stopped; syncs run as a `dataSync` foreground worker; (f) dates that come undone after a download are fixed by hash; (a) HTTP 416 on resume restarts the download; (b) one waiting run per pair, not a storm; (d) a download that ends early resumes once in the same run, and the run details say so.
-- **Stable:** both devices ran overnight (the phone on the session-27 build, the tablet on the latest) with 0 uploads, 0 kept both and 0 pauses (session 29). Files don't sync over and over once a first sync is through.
-- **Open findings:** (c) a `:` in a file name fails every run on the phone; it should be skipped with a clear message. (f) has a known cause now: on shared storage, a file renamed over an existing one takes back the old file's date within seconds. Next: set the date again after the rename (or delete before it), so downloads stop needing a "date fixed" run. (a) and the in-run resume (d) are fixed in code but unproven on a device; a re-download of two large files on the tablet wasn't cut off.
+- **Releases.** v0.2 is out (2026-11-30). v0.3 is prepared (versionCode 3, the changelog) but not released: Ko-op and Claude run `scripts/release.sh --publish` together. The release key is in KeePassXC (`ncsync release key`).
+- **Since v0.2, committed, not released:** whole-server pairs; the sync-log freeze fix; a run stops when the network goes and retries; a lock per pair; syncs run as a `dataSync` foreground worker; (a) HTTP 416 on resume restarts the download; (b) one waiting run per pair; (d) a cut-off download resumes once in the same run; (f) the date is set again after a download or merge replaces a file, with the "date fixed by hash" repair as the fallback; (c) a server name the phone can't store is skipped with a reason; "Copy run details" and one `Log.i` line per run.
+- **Stable:** both devices ran overnight with 0 uploads, 0 kept both and 0 pauses (session 29), before the (c) and (f) fixes.
+- **Not yet seen on a device:** (a), (d), and session 33's (c), (f) and diagnostics. Development is on T16 now (`~/wrk/ncsync`); its adb key isn't paired with either device.
 
 ## Open questions
 
