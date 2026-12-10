@@ -1,6 +1,6 @@
 # **Beware: vibe coding ahead**
 
-Most of ncsync's code was written by an AI model (Claude), directed and tested by its author. It has been used on one phone (a Pixel 8) against one Nextcloud server. Keep a backup of anything you sync with it.
+Most of ncsync's code was written by an AI model (Claude), directed and tested by its author. It has been used on two devices (a Pixel 8 phone and a tablet) against one Nextcloud server. Keep a backup of anything you sync with it.
 
 ncsync is a two-way Nextcloud folder sync for Android. It keeps a folder on your phone and a folder on your Nextcloud server in sync, and it syncs when something changes rather than rescanning everything on a timer.
 
@@ -24,12 +24,13 @@ ncsync is a two-way Nextcloud folder sync for Android. It keeps a folder on your
 1. Install the app and open it.
 2. Enter your server's address and sign in in the browser.
 3. Grant all files access.
-4. Under **On the phone**, choose a folder; then under **On the server**, choose one. Each opens a picker that lists the folders a level at a time (files show greyed out) and can make a new folder with **New folder**. Tap **Use this folder** to pick the one you're in.
+4. Under **On the phone**, choose a folder; then under **On the server**, choose one. Each opens a picker that lists the folders a level at a time (files show greyed out) and can make a new folder with **New folder**. Tap **Use this folder** to pick the one you're in. On the server, using the top level syncs all your files.
 5. Tap **Start syncing**. The first run only adds files, never deletes, and starts on its own; **Sync now** runs one any time. Turn on live mode if you want changes to arrive within seconds.
 
 ## Limits
 
 - One folder pair.
+- A server file or folder whose name the phone can't store (one with `:`, for example) is skipped. The sync log says which, and why.
 - No in-app conflict resolver; conflicted copies are listed in the notification and the sync log.
 - Ignore rules exist in the sync engine but aren't in the app yet.
 - The Nextcloud desktop client doesn't download ncsync's conflicted copies, most likely because their names match its own conflict pattern.
