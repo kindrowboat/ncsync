@@ -50,7 +50,8 @@ android {
         create("dev") {
             initWith(getByName("release"))
             applicationIdSuffix = ".dev"
-            isDebuggable = true
+            // Not debuggable (37): a debuggable build runs the plan step about 20x slower (11.7 s vs 0.6 s on the
+            // whole server), so dev timings mislead. Detailed logs stay on; run-as and the debugger need the debug build.
             manifestPlaceholders["appLabel"] = "ncsync dev"
             buildConfigField("boolean", "DETAILED_LOGS", "true")
             signingConfig = signingConfigs.findByName("dev")

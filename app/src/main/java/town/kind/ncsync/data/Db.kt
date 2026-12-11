@@ -111,6 +111,18 @@ interface SyncDao {
     @Insert fun insertRun(r: RunRow): Long
     @Query("SELECT * FROM run WHERE pairId = :pairId ORDER BY startedAt DESC LIMIT 50") fun runsFlow(pairId: Long): Flow<List<RunRow>>
 
+    /**
+     * Keeps the sync log and the change notes from growing for good: a run every 15 minutes is about 35,000
+     * a year. The log keeps the newest [keepRuns] runs (the screen shows 50); change notes older than
+     * [changesBefore] go.
+     */
+    @Transaction fun trimHistory(pairId: Long, keepRuns: Int, changesBefore: Long) {
+        trimRuns(pairId, keepRuns); trimChanges(pairId, changesBefore)
+    }
+    @Query("DELETE FROM run WHERE pairId = :pairId AND id NOT IN (SELECT id FROM run WHERE pairId = :pairId ORDER BY startedAt DESC LIMIT :keep)")
+    fun trimRuns(pairId: Long, keep: Int)
+    @Query("DELETE FROM change WHERE pairId = :pairId AND at < :before") fun trimChanges(pairId: Long, before: Long)
+
     /** Forgets a pair and everything synced under it (the files themselves are untouched). */
     @Transaction fun forgetPair(pairId: Long) {
         deletePair(pairId); clearRecords(pairId); clearRemoteEntries(pairId); clearRemoteIndex(pairId); clearChanges(pairId); clearRuns(pairId)

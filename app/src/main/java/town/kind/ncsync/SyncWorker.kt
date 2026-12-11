@@ -126,6 +126,8 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 // A row over about 2 MB can't be read back (SQLiteBlobTooBigException), and the app
                 // shows only the first lines anyway: a run that failed 29,574 files did that.
                 pauseMessage = paused?.message, detail = shortDetail(detail, keep = DETAIL_LINES)))
+            runCatching { dao.trimHistory(pairId, keepRuns = KEEP_RUNS, changesBefore = System.currentTimeMillis() - KEEP_CHANGES_MS) }
+                .onFailure { Log.w(TAG, "trimming the sync log of pair $pairId failed", it) }
         }
 
         // How long each step of the run took, for the logcat line and the run's detail (no paths: safe in release).
@@ -133,6 +135,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         var stepStart = System.currentTimeMillis()
         fun lap(name: String) { val now = System.currentTimeMillis(); took[name] = now - stepStart; stepStart = now }
         fun tookLine() = took.entries.joinToString(", ") { (k, v) -> "$k %.1fs".format(v / 1000.0) }
+        val planSteps = mutableListOf<String>()
 
         var lastShown = 0L
         var lastDone = 0; var lastTotal = 0
@@ -203,8 +206,10 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 localSnap,
                 remoteSnap,
                 source,
+                step = { name, ms -> planSteps += "$name %.1fs".format(ms / 1000.0) },
             )
             lap("plan")
+            Log.i(TAG, "plan steps of pair $pairId: ${planSteps.joinToString(", ")}")
             val limits = DeleteLimits(
                 maxFiles = if (pair.limitFilesOn) pair.limitFiles else null,
                 maxShare = if (pair.limitShareOn) (if (pair.limitSharePct == 33) 1.0 / 3 else pair.limitSharePct / 100.0) else null,
@@ -384,6 +389,10 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
     companion object {
         /** How much of a run's detail is stored: the app shows 12 lines, the rest is for reading the database. */
         const val DETAIL_LINES = 200
+        /** The sync log keeps this many runs per pair (the screen shows 50). */
+        const val KEEP_RUNS = 200
+        /** Change notes (for the ignore picker) older than this go. */
+        const val KEEP_CHANGES_MS = 90L * 24 * 60 * 60 * 1000
         private const val PAUSE_CHANNEL = "paused"
         private const val PAUSE_PREFS = "pause_notes"
         private const val PAUSE_NOTE_BASE = 1000

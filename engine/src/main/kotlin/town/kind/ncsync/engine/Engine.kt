@@ -166,15 +166,27 @@ class SyncEngine(
     fun plan(
         local: Snapshot<LocalEntry>, remote: Snapshot<RemoteEntry>, source: ChangeSource = ChangeSource.SCAN,
         localRootMissing: Boolean = false, remoteRootMissing: Boolean = false,
+        /** Told each step's name and milliseconds, for timing a slow plan. */
+        step: (String, Long) -> Unit = { _, _ -> },
     ): Plan {
+        var t = System.nanoTime()
+        fun lap(name: String) { val now = System.nanoTime(); step(name, (now - t) / 1_000_000); t = now }
         // One read of the records (tens of thousands of rows on a whole server): redate updates its own copy.
-        val (records, redated) = redate(local, store.allRecords())
+        val all = store.allRecords()
+        lap("records ${all.size}")
+        val (records, redated) = redate(local, all)
+        lap("redate ${redated.size}")
         val c = Classifier(ignore, cantStore = cantStore).classify(local, remote, records)
+        lap("classify")
         noteChanges(c, firstSync = records.isEmpty(), source = source)
+        lap("note changes")
         // Count only what the sync considers: a wiped folder that still holds an ignored file is still empty.
         val localKept = local.byPath.values.count { !ignore.isIgnored(it.path, it.isDir) }
         val remoteKept = remote.byPath.values.count { !ignore.isIgnored(it.path, it.isDir) }
-        return Planner.plan(c).copy(scan = ScanFacts(localKept, remoteKept, localRootMissing, remoteRootMissing), redated = redated)
+        lap("counts")
+        val p = Planner.plan(c)
+        lap("planner")
+        return p.copy(scan = ScanFacts(localKept, remoteKept, localRootMissing, remoteRootMissing), redated = redated)
     }
 
     /**
