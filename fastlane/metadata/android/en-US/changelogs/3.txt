@@ -1,8 +1,11 @@
-Whole-server pairs, steadier long syncs, and fixes.
+Written with Claude (AI).
 
-- The server side of a pair can be the whole server.
-- Long syncs run in the foreground, one at a time per pair, and stop cleanly and retry when the network goes.
-- A file name the phone can't store is skipped with a reason instead of failing every run.
+Whole-server pairs, faster scans, steadier long syncs.
+
+- A pair's server side can be the whole server.
+- Scans read folders in parallel (see Speed).
+- Long syncs run in the foreground, one per pair, and retry if the network drops.
+- Names the phone can't store are skipped, with a reason.
 - Dates stay right after downloads; logs hide paths.
-- "Copy run details" in the sync log.
-- In place but not yet seen on a device: resuming a download the server cuts off.
+- "Copy run details"; the sync log keeps the last 200 runs.
+- Untested on a device: resuming a download the server cuts off.
