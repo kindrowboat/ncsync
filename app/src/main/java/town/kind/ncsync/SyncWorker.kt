@@ -184,8 +184,15 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             val transfers = Transfers(dav, info.chunkingV2, bulkUpload = info.bulkUpload)
             val trash = trashFolder(root, pairId)
             show("Looking through the phone folder")
-            val localSnap = localSnapshot(LocalScanner.scan(root.toPath()))
-            lap("phone folder")
+            val source = runCatching { ChangeSource.valueOf(inputData.getString(KEY_SOURCE) ?: "") }.getOrDefault(ChangeSource.SCAN)
+            // Every run takes the folders triggers named, so they don't linger; only a trigger's run scans just those
+            // (and not a first sync, which has no records to stand in for the rest). Anything else reads it all.
+            val scope = Scan.takeScope(applicationContext, pairId)
+            val reads = Scan.readsAtOnce(applicationContext)
+            val scoped = if (source == ChangeSource.CONTENT_TRIGGER && scope != null)
+                store.allRecords().takeIf { it.isNotEmpty() }?.let { LocalScanner.scanScoped(root.toPath(), scope, it, reads) } else null
+            val localSnap = localSnapshot(scoped ?: LocalScanner.scan(root.toPath(), reads))
+            lap(if (scoped != null) "phone folder (${scope!!.size} named)" else "phone folder ($reads at once)")
             show("Listing the server folder")
             val listing = RemoteLister(dav).snapshot(store)
             val remoteSnap = listing.snapshot
@@ -195,7 +202,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             val plan = SyncEngine(store, IgnoreRules.NONE, localRoot = root, bases = bases, cantStore = PhoneNames::problem).plan(
                 localSnap,
                 remoteSnap,
-                runCatching { ChangeSource.valueOf(inputData.getString(KEY_SOURCE) ?: "") }.getOrDefault(ChangeSource.SCAN),
+                source,
             )
             lap("plan")
             val limits = DeleteLimits(

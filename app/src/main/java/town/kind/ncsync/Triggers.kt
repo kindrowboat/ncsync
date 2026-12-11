@@ -28,8 +28,9 @@ import java.util.concurrent.TimeUnit
  *   something on shared storage changes (spike 0b: instant, even with the app
  *   killed; Obsidian's saves are reported, some in-place edits aren't).
  * - [PeriodicWorker], every 15 minutes, which is how server changes arrive
- *   while idle. Every sync scans the phone folder too, so an edit the trigger
- *   missed is still found.
+ *   while idle. A sync it starts scans the whole phone folder, so an edit the
+ *   trigger missed is still found then. A sync a trigger starts reads only the
+ *   folders the trigger named ([Scan]).
  * Neither syncs on its own: both go through [SyncWorker.syncNow], so one pair
  * never has two syncs at once.
  */
@@ -96,7 +97,15 @@ class ChangeWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         // What Android handed over, when a URI didn't resolve to a path (the trigger test: in-place edits).
         if (Logs.detailed) uris.zip(paths).filter { it.second == null }.forEach { Log.d(TAG, "  unresolved uri: ${it.first}") }
         if (Logs.detailed) verdicts.forEach { (p, r) -> Log.d(TAG, "  ${if (r) "change" else "echo"}: ${p?.removePrefix(pair.localPath + "/") ?: "(row gone)"}") }
-        if (relevant) SyncWorker.syncNow(applicationContext, pairId, source = ChangeSource.CONTENT_TRIGGER)
+        if (relevant) {
+            // What the run should read: the folders of the changed paths. A path that didn't resolve (a delete, the
+            // old half of a rename) names nothing to read, and an empty list is too many to list: both read it all.
+            val changed = verdicts.filter { it.second }.map { it.first }
+            Scan.noteChanged(applicationContext, pairId,
+                changed.filterNotNull().map { it.removePrefix(pair.localPath).removePrefix("/") to java.io.File(it).isDirectory },
+                full = uris.isEmpty() || changed.any { it == null })
+            SyncWorker.syncNow(applicationContext, pairId, source = ChangeSource.CONTENT_TRIGGER)
+        }
         // Re-arm. This worker is still running, so APPEND queues the next one behind it
         // (REPLACE would cancel this one); the next one waits for the next change.
         Triggers.armChange(applicationContext, pairId, ExistingWorkPolicy.APPEND_OR_REPLACE)

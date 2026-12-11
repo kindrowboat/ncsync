@@ -5,6 +5,7 @@ import java.nio.file.attribute.FileTime
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -135,6 +136,69 @@ class LocalScannerTest {
             val entries = LocalScanner.scan(root).sortedBy { it.path }
             assertEquals(listOf("sub", "sub/a b.md", "sub/deeper"), entries.map { it.path })
             assertEquals(LocalEntry("sub/a b.md", false, 1_700_000_000_000, 5), entries[1])
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    /** A tree with breadth and depth, part files and a symlink, all of which the scans must treat alike. */
+    private fun tree(root: java.nio.file.Path) {
+        for (i in 0 until 6) for (j in 0 until 5) {
+            val d = Files.createDirectories(root.resolve("top $i/mid $j/low"))
+            Files.writeString(d.resolve("f.md"), "x".repeat(i + j))
+            Files.writeString(d.parent.resolve("g $j.txt"), "y")
+        }
+        Files.writeString(root.resolve("at-root.md"), "r")
+        Files.writeString(root.resolve("top 0/half.ncsync-part"), "skip me")
+        runCatching { Files.createSymbolicLink(root.resolve("link"), root.resolve("top 1")) }
+    }
+
+    @Test fun parallelScanMatchesTheSerialOne() {
+        val root = Files.createTempDirectory("ncsync-scan")
+        try {
+            tree(root)
+            val serial = LocalScanner.scan(root).sortedBy { it.path }
+            assertEquals(6 + 30 * 2 + 30 * 2 + 1, serial.size)
+            for (n in listOf(2, 4, 8, 32)) assertEquals(serial, LocalScanner.scan(root, n).sortedBy { it.path }, "parallelism $n")
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun scopedScanReadsTheScopeAndTakesTheRestFromRecords() {
+        val root = Files.createTempDirectory("ncsync-scan")
+        try {
+            tree(root)
+            val before = LocalScanner.scan(root)
+            val records = before.map { FileRecord(it.path, it.isDir, 0, "", it.mtime, it.size) }
+            // Changes: one inside the flat scope, one under the deep scope, one outside both (not seen).
+            Files.writeString(root.resolve("top 2/mid 1/new.md"), "new")
+            Files.delete(root.resolve("top 2/mid 1/g 1.txt"))
+            Files.writeString(root.resolve("top 3/mid 0/low/f.md"), "longer now")
+            Files.writeString(root.resolve("top 4/unseen.md"), "u")
+            val scope = mapOf("top 2/mid 1" to false, "top 3/mid 0" to true)
+            val got = LocalScanner.scanScoped(root, scope, records, 4)!!.associateBy { it.path }
+            assertNotNull(got["top 2/mid 1/new.md"])
+            assertNull(got["top 2/mid 1/g 1.txt"])
+            assertEquals(10, got["top 3/mid 0/low/f.md"]!!.size)
+            assertNull(got["top 4/unseen.md"])
+            // Outside the scope, the records stand in; a subfolder of the flat scope keeps its record'd contents.
+            assertEquals(records.first { it.path == "top 5/mid 4/low/f.md" }.localSize, got["top 5/mid 4/low/f.md"]!!.size)
+            assertNotNull(got["top 2/mid 1/low/f.md"])
+            assertTrue(got["top 2"]!!.isDir)
+            // The scope's answer for what it reads is the same as a full scan's.
+            val full = LocalScanner.scan(root).associateBy { it.path }
+            for (p in got.keys.filter { it.startsWith("top 3/mid 0/") || it.parent() == "top 2/mid 1" }) assertEquals(full[p], got[p], p)
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun scopedScanWantsAFullScanWhenAScopeFolderIsGone() {
+        val root = Files.createTempDirectory("ncsync-scan")
+        try {
+            tree(root)
+            assertNull(LocalScanner.scanScoped(root, mapOf("top 9" to false), emptyList()))
         } finally {
             root.toFile().deleteRecursively()
         }

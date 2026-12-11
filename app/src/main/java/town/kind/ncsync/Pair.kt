@@ -189,6 +189,7 @@ fun PairSection(model: PairModel = viewModel()) {
         }
     }
     SafetySettings(p, model)
+    SpeedSettings()
 
     Text("Sync log", style = MaterialTheme.typography.titleSmall)
     if (runs.isEmpty()) Text("No runs yet.")
@@ -301,6 +302,20 @@ private fun ChargingSwitch() {
             color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         OutlinedButton(onClick = { askExemption() }) { Text("Allow") }
     }
+}
+
+/** How many folders a scan reads at once: one setting for the app, defaulting to [Scan.recommended]. */
+@Composable
+private fun SpeedSettings() {
+    val context = LocalContext.current
+    val recommended = remember { Scan.recommended() }
+    var value by remember { mutableStateOf(Scan.readsAtOnce(context)) }
+    Text("Speed", style = MaterialTheme.typography.titleSmall)
+    NumberSetting("Read the phone folder this many folders at a time:", "at once", true, value, Scan.range, "Whole number, ${Scan.range.first} to ${Scan.range.last}.",
+        { _, n -> Scan.setReadsAtOnce(context, n); value = n }, canTurnOff = false)
+    Text("Recommended for this device: $recommended (one per processor core).${if (value == recommended) " That's what it's set to." else ""} " +
+        "More can be faster, until Android's storage can't keep up; then it's slower.", style = MaterialTheme.typography.bodySmall)
+    if (value != recommended) OutlinedButton(onClick = { Scan.setReadsAtOnce(context, recommended); value = recommended }) { Text("Use $recommended") }
 }
 
 /** A positive whole number in [range], or null. */
