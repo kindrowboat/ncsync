@@ -178,7 +178,7 @@ class SyncEngine(
         lap("redate ${redated.size}")
         val c = Classifier(ignore, cantStore = cantStore).classify(local, remote, records)
         lap("classify")
-        noteChanges(c, firstSync = records.isEmpty(), source = source)
+        noteChanges(c, firstSync = isFirstSync(c, records.size), source = source)
         lap("note changes")
         // Count only what the sync considers: a wiped folder that still holds an ignored file is still empty.
         val localKept = local.byPath.values.count { !ignore.isIgnored(it.path, it.isDir) }
@@ -224,6 +224,14 @@ class SyncEngine(
         }
         return (if (updated.isEmpty()) records else records.map { updated[it.path] ?: it }) to out
     }
+
+    /**
+     * A first sync, for [noteChanges]: no records yet, or more files without a record than with one. The second
+     * catches a first sync that was stopped and resumed: the first part left some records, and without it every
+     * file the rest brings in was noted as a change (30,478 of them on the phone, 2026-12-11).
+     */
+    internal fun isFirstSync(c: Classification, recorded: Int): Boolean =
+        recorded == 0 || c.changes.count { it is Change.NewLocal || it is Change.NewRemote || it is Change.NewBoth } > recorded
 
     /**
      * Count what changed, for the ignore picker. On a first sync everything
