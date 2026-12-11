@@ -128,6 +128,12 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 pauseMessage = paused?.message, detail = shortDetail(detail, keep = DETAIL_LINES)))
         }
 
+        // How long each step of the run took, for the logcat line and the run's detail (no paths: safe in release).
+        val took = linkedMapOf<String, Long>()
+        var stepStart = System.currentTimeMillis()
+        fun lap(name: String) { val now = System.currentTimeMillis(); took[name] = now - stepStart; stepStart = now }
+        fun tookLine() = took.entries.joinToString(", ") { (k, v) -> "$k %.1fs".format(v / 1000.0) }
+
         var lastShown = 0L
         var lastDone = 0; var lastTotal = 0
         /** Shows [step] in the app while this run works; per-file updates come at most four times a second. */
@@ -159,6 +165,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 return@withContext Result.failure()
             }
 
+            stepStart = System.currentTimeMillis()
             show("Checking the server")
             val info = ServerProbe.detect(http, account)
             val dav = WebDav(http, account, info.userId, pair.remotePath)
@@ -172,13 +179,17 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 Transfers(parentDav, false).mkdir(name)
             }
 
+            lap("server check")
             val store = RoomStateStore(dao, pairId)
             val transfers = Transfers(dav, info.chunkingV2, bulkUpload = info.bulkUpload)
             val trash = trashFolder(root, pairId)
             show("Looking through the phone folder")
             val localSnap = localSnapshot(LocalScanner.scan(root.toPath()))
+            lap("phone folder")
             show("Listing the server folder")
-            val remoteSnap = RemoteLister(dav).snapshot(store).snapshot
+            val listing = RemoteLister(dav).snapshot(store)
+            val remoteSnap = listing.snapshot
+            lap(if (listing.fullListing) "server listing (full)" else "server listing")
             show("Working out what changed")
             val bases = FileBaseStore(baseDir(applicationContext, pairId))
             val plan = SyncEngine(store, IgnoreRules.NONE, localRoot = root, bases = bases, cantStore = PhoneNames::problem).plan(
@@ -186,6 +197,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 remoteSnap,
                 runCatching { ChangeSource.valueOf(inputData.getString(KEY_SOURCE) ?: "") }.getOrDefault(ChangeSource.SCAN),
             )
+            lap("plan")
             val limits = DeleteLimits(
                 maxFiles = if (pair.limitFilesOn) pair.limitFiles else null,
                 maxShare = if (pair.limitShareOn) (if (pair.limitSharePct == 33) 1.0 / 3 else pair.limitSharePct / 100.0) else null,
@@ -197,8 +209,11 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 batchStarted = { n -> show("Sending $n files together", lastDone, lastTotal.takeIf { it > 0 } ?: plan.actions.count { it !is town.kind.ncsync.engine.Action.Conflict }) },
                 stopped = { isStopped })
                 .run(plan, allowMassDelete, allowEmptySide)
+            lap("run")
+            Log.i(TAG, "timing of pair $pairId: ${tookLine()}")
             val lines = buildList {
                 add(DryRun.summary(plan, report.resolved))
+                add("Took: ${tookLine()}")
                 report.paused?.let { add("Paused: ${it.message}") }
                 plan.redated.forEach { add("date fixed, content the same: $it") }
                 if (report.stopped) add("Stopped by Android after $lastDone of $lastTotal; what's done is kept, and the next run does the rest.")

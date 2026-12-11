@@ -196,6 +196,20 @@ class WebDavTest {
         assertEquals(5, r.snapshot.size)
     }
 
+    @Test fun remoteListerDoesntRewriteAnUnchangedIndex() {
+        val store = indexedStore()
+        var writes = 0
+        val counting = object : StateStore by store {
+            override fun putRemoteIndex(index: RemoteIndex) { writes++; store.putRemoteIndex(index) }
+        }
+        RemoteLister(dav()).snapshot(counting)
+        assertEquals(0, writes) // root ETag unchanged: the saved index stands
+        tree[""] = tree[""]!!.copy(etag = "root2")
+        RemoteLister(dav()).snapshot(counting)
+        assertEquals(1, writes)
+        assertEquals("root2", store.remoteIndex()!!.rootEtag)
+    }
+
     @Test fun remoteListerWalksOnlyChangedFolders() {
         val store = indexedStore()
         // "notes/sub" changed on the server since the last listing, and so did its ancestors.

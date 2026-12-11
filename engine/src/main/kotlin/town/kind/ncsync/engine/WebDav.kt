@@ -384,14 +384,16 @@ class RemoteLister(private val dav: WebDav) {
                 fun unchanged(d: RemoteEntry) = old[d.path]?.let { it.isDir && it.fileId == d.fileId && it.etag == d.etag } == true
                 val listed = dav.walk(parallelism) { !unchanged(it) }
                 val listedPaths = listed.map { it.path }.toHashSet()
-                val unchangedDirs = listed.filter { it.isDir && unchanged(it) }.map { it.path }
-                val kept = index.entries.filter { e ->
-                    e.path !in listedPaths && unchangedDirs.any { e.path.isAtOrUnder(it) && e.path != it }
-                }
+                val unchangedDirs = listed.filter { it.isDir && unchanged(it) }.map { it.path }.toHashSet()
+                // Kept: what the index had below a folder the walk didn't go into. Look up each entry's
+                // ancestors (a few per path) rather than testing every unchanged folder (thousands, on a whole server).
+                fun underUnchanged(p: RelPath): Boolean = generateSequence(p.parent()) { it.parent() }.any { it in unchangedDirs }
+                val kept = index.entries.filter { e -> e.path !in listedPaths && underUnchanged(e.path) }
                 RemoteSnapshotResult(remoteSnapshot(listed + kept), fullListing = false, rootEtag = now)
             }
         }
-        store.putRemoteIndex(RemoteIndex(now, result.snapshot.byPath.values.toList()))
+        // Root ETag unchanged: the index already is this listing, so don't write it all again.
+        if (index == null || index.rootEtag != now) store.putRemoteIndex(RemoteIndex(now, result.snapshot.byPath.values.toList()))
         return result
     }
 }

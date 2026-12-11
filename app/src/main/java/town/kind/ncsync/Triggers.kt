@@ -93,6 +93,8 @@ class ChangeWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         }
         val relevant = uris.isEmpty() || verdicts.any { it.second }
         if (Logs.detailed) Log.d(TAG, "change trigger: ${uris.size} uri(s), ${inPair.size} in the pair, relevant=$relevant")
+        // What Android handed over, when a URI didn't resolve to a path (the trigger test: in-place edits).
+        if (Logs.detailed) uris.zip(paths).filter { it.second == null }.forEach { Log.d(TAG, "  unresolved uri: ${it.first}") }
         if (Logs.detailed) verdicts.forEach { (p, r) -> Log.d(TAG, "  ${if (r) "change" else "echo"}: ${p?.removePrefix(pair.localPath + "/") ?: "(row gone)"}") }
         if (relevant) SyncWorker.syncNow(applicationContext, pairId, source = ChangeSource.CONTENT_TRIGGER)
         // Re-arm. This worker is still running, so APPEND queues the next one behind it

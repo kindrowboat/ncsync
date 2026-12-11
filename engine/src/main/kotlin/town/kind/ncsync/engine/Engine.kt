@@ -51,8 +51,8 @@ class SyncEngine(
         local: Snapshot<LocalEntry>, remote: Snapshot<RemoteEntry>, source: ChangeSource = ChangeSource.SCAN,
         localRootMissing: Boolean = false, remoteRootMissing: Boolean = false,
     ): Plan {
-        val redated = redate(local)
-        val records = store.allRecords()
+        // One read of the records (tens of thousands of rows on a whole server): redate updates its own copy.
+        val (records, redated) = redate(local, store.allRecords())
         val c = Classifier(ignore, cantStore = cantStore).classify(local, remote, records)
         noteChanges(c, firstSync = records.isEmpty(), source = source)
         // Count only what the sync considers: a wiped folder that still holds an ignored file is still empty.
@@ -70,12 +70,13 @@ class SyncEngine(
      * So: a file whose size matches its record but whose mtime doesn't is hashed and compared with the record's
      * [FileRecord.hash], or failing that with its saved base. If the content is the same, the file wasn't
      * edited: its record takes the mtime on disk (and its base moves along), so it classifies as unchanged.
-     * Only the date is changed, and only when the content is proven the same. Returns the paths re-dated.
+     * Only the date is changed, and only when the content is proven the same. Returns [records] with the re-dated ones updated, and the paths re-dated.
      */
-    private fun redate(local: Snapshot<LocalEntry>): List<RelPath> {
-        val root = localRoot ?: return emptyList()
+    private fun redate(local: Snapshot<LocalEntry>, records: Collection<FileRecord>): Pair<Collection<FileRecord>, List<RelPath>> {
+        val root = localRoot ?: return records to emptyList()
         val out = mutableListOf<RelPath>()
-        for (rec in store.allRecords()) {
+        val updated = hashMapOf<RelPath, FileRecord>()
+        for (rec in records) {
             if (rec.isDir) continue
             val l = local[rec.path] ?: continue
             if (l.isDir || l.size != rec.localSize || l.mtime == rec.localMtime || l.size > Hashes.MAX_BYTES) continue
@@ -89,10 +90,11 @@ class SyncEngine(
             if (actual != expected) continue
             val now = rec.copy(localMtime = l.mtime, hash = actual)
             store.put(now)
+            updated[rec.path] = now
             bases?.let { b -> runCatching { (base ?: b.get(rec))?.let { b.put(now, it) } ?: b.remove(rec.path) } }
             out += rec.path
         }
-        return out
+        return (if (updated.isEmpty()) records else records.map { updated[it.path] ?: it }) to out
     }
 
     /**

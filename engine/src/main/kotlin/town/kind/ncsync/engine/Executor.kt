@@ -634,8 +634,9 @@ class Executor(
 
     /** The empty-side guard: the one place that decides it. Needs records, so a first sync never pauses. */
     private fun emptySidePause(plan: Plan): RunPause.EmptySide? {
-        val files = store.allRecords().count { !it.isDir }
-        if (store.allRecords().isEmpty()) return null
+        val records = store.allRecords()
+        if (records.isEmpty()) return null
+        val files = records.count { !it.isDir }
         val s = plan.scan
         val localMissing = s.localRootMissing || !localRoot.isDirectory
         return when {
@@ -648,6 +649,8 @@ class Executor(
     }
 
     private fun massDeletePause(plan: Plan): RunPause.MassDelete? {
+        // Nothing to delete, nothing to pause for: skip reading every record.
+        if (plan.localDeletes.isEmpty() && plan.remoteDeletes.isEmpty()) return null
         val records = store.allRecords()
         val total = records.count { !it.isDir }
         val files = (plan.localDeletes.map { it.path to it.isDir } + plan.remoteDeletes.map { it.path to it.isDir }).sumOf { (p, isDir) ->
